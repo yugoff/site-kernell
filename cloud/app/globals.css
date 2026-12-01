@@ -2879,29 +2879,28 @@ td {
   right: 24px;
   bottom: 24px;
   z-index: 55;
+  isolation: isolate;
   display: inline-flex;
   align-items: center;
   gap: 11px;
   padding: 9px 13px 9px 10px;
   border-radius: 999px;
-  background: rgb(255 253 249 / 0.78);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgb(255 253 249 / 0.88);
+  backdrop-filter: blur(12px) saturate(1.1);
+  -webkit-backdrop-filter: blur(12px) saturate(1.1);
   color: var(--ink);
-  border: 1px solid rgb(227 216 205 / 0.9);
-  box-shadow: 0 14px 34px -12px rgb(29 26 27 / 0.22),
-    0 2px 8px rgb(29 26 27 / 0.06);
+  border: 1px solid rgb(227 216 205 / 0.92);
+  box-shadow: 0 4px 14px rgb(71 44 39 / 0.06);
   transition: transform 180ms var(--ease-out),
     background 180ms var(--ease-out),
     border-color 180ms var(--ease-out),
     box-shadow 180ms var(--ease-out);
 }
 .floating-cart:hover {
-  background: rgb(255 253 249 / 0.92);
+  background: rgb(255 253 249 / 0.96);
   border-color: #ccb8be;
   transform: translateY(-2px);
-  box-shadow: 0 18px 38px -12px rgb(29 26 27 / 0.28),
-    0 4px 12px rgb(29 26 27 / 0.08);
+  box-shadow: 0 8px 20px rgb(71 44 39 / 0.1);
 }
 .floating-cart:hover .floating-cart-icon {
   background: var(--accent);
@@ -2921,7 +2920,7 @@ td {
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: rgb(233 220 224 / 0.85);
+  background: #efe3e6;
   color: var(--accent);
   flex-shrink: 0;
   transition: background 180ms var(--ease-out), color 180ms var(--ease-out);
@@ -2951,7 +2950,7 @@ td {
   height: 24px;
   padding: 0 7px;
   border-radius: 999px;
-  background: rgb(243 236 231 / 0.9);
+  background: #f5eee8;
   border: 1px solid var(--rule);
   color: var(--accent);
   font-size: 11px;
@@ -3949,7 +3948,7 @@ td {
   }
   .floating-cart {
     right: 16px;
-    bottom: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
     padding: 8px 10px 8px 9px;
     gap: 8px;
   }
