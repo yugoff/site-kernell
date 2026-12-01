@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { LoaderCircle, Plus, ShieldCheck } from "lucide-react";
+import { Info, LoaderCircle, Plus, ShieldCheck } from "lucide-react";
 import { api, clientUuid, SelectField, type SelectOption } from "./ui";
 import { money, type Service } from "@cloud/lib/catalog";
 
@@ -39,6 +39,25 @@ const API_CATEGORY_MAP: Partial<Record<InfraCategoryChoice, string>> = {
   network_drive: "network_drives",
 };
 
+const INFRA_DESCRIPTIONS: Record<InfraCategoryChoice, string> = {
+  database:
+    "Управляемая база данных (PostgreSQL, MySQL, Redis, MongoDB и др.) с готовым сервером, резервированием и сетевым доступом.",
+  s3: "Объектное хранилище для файлов, медиа, резервных копий и статики по S3-совместимому API.",
+  k8s: "Управляемый кластер Kubernetes для запуска контейнеров, микросервисов и автоматического масштабирования.",
+  balancer:
+    "Распределяет входящий сетевой и HTTP/HTTPS-трафик между несколькими серверами для отказоустойчивости.",
+  cdn: "Сеть доставки контента (CDN): кэширует статику и медиа ближе к пользователям и ускоряет загрузку сайта.",
+  router:
+    "Облачный маршрутизатор для маршрутизации трафика и связи приватных сетей с интернетом и внешними каналами.",
+  network_drive:
+    "Подключаемый облачный диск нужного объёма, который можно примонтировать к серверу как дополнительное хранилище.",
+  floating_ip:
+    "Выделенный публичный IPv4-адрес, который можно переключать между серверами без смены DNS-записей.",
+  vpc: "Изолированная приватная сеть для защищённого обмена трафиком между серверами, базами данных и кластерами.",
+  firewall:
+    "Сетевой экран на уровне облака: фильтрует входящий и исходящий трафик серверов по правилам портов и IP.",
+};
+
 type GenericPreset = Record<string, unknown> & {
   id: number;
   description?: string;
@@ -47,11 +66,92 @@ type GenericPreset = Record<string, unknown> & {
   type?: string;
   location?: string;
   cpu?: number;
+  cpu_frequency?: string;
   ram?: number;
+  disk?: number;
+  storage_class?: string;
+  replica_count?: number;
+  request_per_second?: number;
+  bandwidth?: number;
+  node_count?: number;
+  read?: number;
+  write?: number;
   min?: number;
   max?: number;
   step?: number;
 };
+
+function formatMbToGb(mb: number): string {
+  if (mb >= 1024) {
+    const gb = mb / 1024;
+    const formatted = Number.isInteger(gb)
+      ? String(gb)
+      : gb.toFixed(1).replace(/\.0$/, "");
+    return `${formatted} ГБ`;
+  }
+  return `${mb} МБ`;
+}
+
+function formatStorageClass(value: string): string {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "hot") return "Горячее (Hot)";
+  if (normalized === "cold") return "Холодное (Cold)";
+  return value;
+}
+
+function buildPresetSpecs(
+  kind: InfraCategoryChoice,
+  preset: GenericPreset | undefined,
+): string[] {
+  if (!preset) return [];
+  const specs: string[] = [];
+
+  if (typeof preset.cpu === "number" && preset.cpu > 0) {
+    const freq =
+      typeof preset.cpu_frequency === "string" && preset.cpu_frequency.trim()
+        ? ` (${preset.cpu_frequency.trim()} ГГц)`
+        : "";
+    specs.push(`${preset.cpu} vCPU${freq}`);
+  }
+  if (typeof preset.ram === "number" && preset.ram > 0) {
+    specs.push(`RAM ${formatMbToGb(preset.ram)}`);
+  }
+  if (typeof preset.disk === "number" && preset.disk > 0) {
+    specs.push(`Диск ${formatMbToGb(preset.disk)}`);
+  }
+  if (typeof preset.storage_class === "string" && preset.storage_class.trim()) {
+    specs.push(`Класс: ${formatStorageClass(preset.storage_class)}`);
+  }
+  if (kind === "network_drive" && typeof preset.type === "string" && preset.type.trim()) {
+    specs.push(`Тип: ${preset.type.trim().toUpperCase()}`);
+  }
+  if (typeof preset.min === "number" && typeof preset.max === "number") {
+    specs.push(`Объём: ${preset.min}–${preset.max} ГБ`);
+  }
+  if (typeof preset.read === "number" && preset.read > 0) {
+    specs.push(`Чтение ${preset.read} МБ/с`);
+  }
+  if (typeof preset.write === "number" && preset.write > 0) {
+    specs.push(`Запись ${preset.write} МБ/с`);
+  }
+  if (typeof preset.node_count === "number" && preset.node_count > 0) {
+    specs.push(`Узлов: ${preset.node_count}`);
+  }
+  if (typeof preset.replica_count === "number" && preset.replica_count > 0) {
+    specs.push(`Реплик: ${preset.replica_count}`);
+  }
+  if (typeof preset.request_per_second === "number" && preset.request_per_second > 0) {
+    specs.push(`До ${preset.request_per_second} RPS`);
+  }
+  if (typeof preset.bandwidth === "number" && preset.bandwidth > 0) {
+    specs.push(`Канал ${preset.bandwidth} Мбит/с`);
+  }
+  if (typeof preset.location === "string" && preset.location.trim()) {
+    specs.push(`Локация: ${preset.location.trim()}`);
+  }
+
+  return specs;
+}
 
 function dbFamily(value: string): string {
   return value.trim().toLowerCase().replace(/[0-9_]+$/, "");
@@ -183,6 +283,11 @@ export function InfraOrderForm({
       : rawPresets;
   const activePreset =
     filteredPresets.find((p) => p.id === presetId) ?? filteredPresets[0];
+  const presetDescription =
+    activePreset?.description?.trim() ||
+    activePreset?.description_short?.trim() ||
+    "";
+  const presetSpecs = buildPresetSpecs(kind, activePreset);
 
   const isFreeResource = kind === "vpc" || kind === "firewall";
   const estimatedPrice = isFreeResource
@@ -257,6 +362,11 @@ export function InfraOrderForm({
           badge: opt.id === "vpc" || opt.id === "firewall" ? "Бесплатно" : undefined,
         }))}
       />
+
+      <div className="infra-info-box">
+        <Info size={16} />
+        <span>{INFRA_DESCRIPTIONS[kind]}</span>
+      </div>
 
       {kind !== "floating_ip" && (
         <label className="field">
@@ -481,12 +591,30 @@ export function InfraOrderForm({
 
       {API_CATEGORY_MAP[kind] &&
         (filteredPresets.length > 0 ? (
-          <SelectField
-            label="Тариф"
-            value={String(activePreset?.id ?? "")}
-            onChange={(next) => setPresetId(Number(next))}
-            options={filteredPresets.map((p) => formatPresetOption(kind, p))}
-          />
+          <>
+            <SelectField
+              label="Тариф"
+              value={String(activePreset?.id ?? "")}
+              onChange={(next) => setPresetId(Number(next))}
+              options={filteredPresets.map((p) => formatPresetOption(kind, p))}
+            />
+            {(presetDescription || presetSpecs.length > 0) && (
+              <div className="infra-preset-box">
+                {presetDescription && (
+                  <p className="infra-preset-desc">{presetDescription}</p>
+                )}
+                {presetSpecs.length > 0 && (
+                  <div className="infra-spec-list">
+                    {presetSpecs.map((spec) => (
+                      <span key={spec} className="infra-spec-chip">
+                        {spec}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
         ) : (
           <label className="field">
             Тариф
@@ -508,7 +636,7 @@ export function InfraOrderForm({
       {!isFreeResource && (
         <p className="secure-note">
           <ShieldCheck size={17} /> Заказ сохранится в разделе «Заказы» для оплаты
-          с баланса.
+          с баланса или картой.
         </p>
       )}
 

@@ -3049,6 +3049,58 @@ td {
 .secure-note > svg {
   color: var(--green);
 }
+
+.infra-info-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--rule);
+  background: rgba(255, 255, 255, 0.55);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  opacity: 0.88;
+}
+
+.infra-info-box > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.infra-preset-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--rule);
+  background: #f8f3ed;
+  font-size: 0.84rem;
+  line-height: 1.4;
+}
+
+.infra-preset-desc {
+  margin: 0;
+  opacity: 0.86;
+}
+
+.infra-spec-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.infra-spec-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--rule);
+  background: #fff;
+  font-size: 0.78rem;
+  line-height: 1.25;
+}
 .payment-preview {
   text-align: center;
   padding: 10px;
