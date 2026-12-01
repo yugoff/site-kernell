@@ -165,6 +165,7 @@ export type PendingOrderPayment = {
   amountRub: number;
   walletReservedRub: number;
   confirmationUrl: string | null;
+  batch?: boolean;
 };
 export type Order = {
   id: string;

@@ -234,19 +234,43 @@ export async function refundOrderIfNeeded(orderId: string, reason: string) {
   const retailRub = order.retail_amount ?? order.amount;
   const retailKopecks = Math.max(0, retailRub * 100);
 
-  const orderPayment = (await sql
+  const directOrderPayment = (await sql
     .prepare(
-      "SELECT id,external_id,amount_kopecks,wallet_reserved_kopecks,refunded_kopecks FROM payments WHERE order_id=? AND purpose='order' AND status='succeeded' ORDER BY created_at DESC LIMIT 1",
+      "SELECT id,external_id,amount_kopecks AS order_card_kopecks,wallet_reserved_kopecks,amount_kopecks AS payment_amount_kopecks,refunded_kopecks FROM payments WHERE order_id=? AND purpose='order' AND status='succeeded' ORDER BY created_at DESC LIMIT 1",
     )
     .get(order.id)) as
     | {
         id: string;
         external_id: string | null;
-        amount_kopecks: number;
+        order_card_kopecks: number;
         wallet_reserved_kopecks: number;
+        payment_amount_kopecks: number;
         refunded_kopecks: number;
       }
     | undefined;
+
+  const orderPayment =
+    directOrderPayment ??
+    ((await sql
+      .prepare(
+        `SELECT p.id,p.external_id,po.card_kopecks AS order_card_kopecks,
+                po.wallet_reserved_kopecks,p.amount_kopecks AS payment_amount_kopecks,
+                p.refunded_kopecks
+         FROM payment_orders po
+         JOIN payments p ON p.id=po.payment_id
+         WHERE po.order_id=? AND p.purpose='order_batch' AND p.status='succeeded'
+         ORDER BY p.created_at DESC LIMIT 1`,
+      )
+      .get(order.id)) as
+      | {
+          id: string;
+          external_id: string | null;
+          order_card_kopecks: number;
+          wallet_reserved_kopecks: number;
+          payment_amount_kopecks: number;
+          refunded_kopecks: number;
+        }
+      | undefined);
 
   if (!orderPayment) {
     await batch(
@@ -339,9 +363,13 @@ export async function refundOrderIfNeeded(orderId: string, reason: string) {
       {
         reason,
         walletRefundKopecks: orderPayment.wallet_reserved_kopecks,
-        cardRefundPendingKopecks: Math.max(
-          0,
-          orderPayment.amount_kopecks - (orderPayment.refunded_kopecks || 0),
+        cardRefundPendingKopecks: Math.min(
+          orderPayment.order_card_kopecks,
+          Math.max(
+            0,
+            orderPayment.payment_amount_kopecks -
+              (orderPayment.refunded_kopecks || 0),
+          ),
         ),
       },
       true,
@@ -350,9 +378,13 @@ export async function refundOrderIfNeeded(orderId: string, reason: string) {
 
   if (!claimFail.meta.changes) return;
 
-  const cardRefundKopecks = Math.max(
-    0,
-    orderPayment.amount_kopecks - (orderPayment.refunded_kopecks || 0),
+  const cardRefundKopecks = Math.min(
+    orderPayment.order_card_kopecks,
+    Math.max(
+      0,
+      orderPayment.payment_amount_kopecks -
+        (orderPayment.refunded_kopecks || 0),
+    ),
   );
   if (cardRefundKopecks > 0 && orderPayment.external_id) {
     try {
@@ -386,6 +418,17 @@ export async function refundOrderIfNeeded(orderId: string, reason: string) {
         );
       } else if (ykRefund.status === "succeeded") {
         await batch(
+          sql
+            .prepare(
+              "INSERT INTO yookassa_refunds (external_id,payment_id,amount_kopecks,status,created_at,updated_at) VALUES (?,?,?,'succeeded',?,?) ON CONFLICT(external_id) DO NOTHING",
+            )
+            .bind(
+              ykRefund.id,
+              orderPayment.id,
+              cardRefundKopecks,
+              refundIso,
+              refundIso,
+            ),
           sql
             .prepare(
               "UPDATE payments SET refund_status='succeeded',refunded_kopecks=MIN(amount_kopecks,COALESCE(refunded_kopecks,0)+?),updated_at=? WHERE id=?",

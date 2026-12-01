@@ -25,36 +25,44 @@ export async function POST(
 
     let serviceId: string | null = null;
     let orderStatus: string | null = null;
-    if (
-      result.status === "succeeded" &&
-      result.purpose === "order" &&
-      result.orderId &&
-      timewebToken()
-    ) {
-      const jobId =
-        result.jobId ??
-        ((
-          await db()
-            .prepare(
-              "SELECT id FROM provisioning_jobs WHERE order_id=? AND user_id=? AND status='queued' ORDER BY created_at DESC LIMIT 1",
-            )
-            .get(result.orderId, user.id)
-        )?.id as string | undefined) ??
-        null;
+    const isOrderOrBatch =
+      result.purpose === "order" || result.purpose === "order_batch";
+    if (result.status === "succeeded" && isOrderOrBatch && timewebToken()) {
+      const sql = db();
+      const jobIds = result.jobIds?.length
+        ? result.jobIds
+        : ((
+            await sql
+              .prepare(
+                `SELECT pj.id
+                 FROM provisioning_jobs pj
+                 LEFT JOIN payment_orders po ON po.order_id=pj.order_id
+                 WHERE pj.user_id=? AND pj.status='queued'
+                   AND (pj.order_id=? OR po.payment_id=?)
+                 ORDER BY pj.created_at ASC`,
+              )
+              .all(user.id, result.orderId ?? "", result.paymentId)
+          ) as Array<{ id: string }>).map((row) => row.id);
 
-      if (jobId) {
-        const outcome = await processSingleProvisioningJob(jobId);
-        if ("serviceId" in outcome) {
-          serviceId = outcome.serviceId ?? null;
+      for (const jobId of jobIds) {
+        const outcome = await processSingleProvisioningJob(jobId).catch(
+          () => null,
+        );
+        if (outcome && "serviceId" in outcome && outcome.serviceId) {
+          serviceId = serviceId ?? outcome.serviceId;
         }
       }
-      const order = (await db()
-        .prepare("SELECT status FROM orders WHERE id=? AND user_id=?")
-        .get(result.orderId, user.id)) as { status: string } | undefined;
-      orderStatus = order?.status ?? null;
+
+      if (result.orderId) {
+        const order = (await sql
+          .prepare("SELECT status FROM orders WHERE id=? AND user_id=?")
+          .get(result.orderId, user.id)) as { status: string } | undefined;
+        orderStatus = order?.status ?? null;
+      }
     } else if (
       result.status === "succeeded" &&
       result.purpose !== "order" &&
+      result.purpose !== "order_batch" &&
       result.credited
     ) {
       await retryAutoRenewalsForUser(user.id).catch(() => null);

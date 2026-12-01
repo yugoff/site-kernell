@@ -40,30 +40,32 @@ export async function POST(request: Request) {
       event === "payment.waiting_for_capture"
     ) {
       const synced = await syncYooKassaPayment(externalId);
-      if (
+      const isOrderOrBatch =
         synced.matched &&
-        synced.status === "succeeded" &&
-        synced.purpose === "order" &&
-        synced.orderId &&
-        timewebToken()
-      ) {
-        const jobId =
-          synced.jobId ??
-          ((
-            await db()
-              .prepare(
-                "SELECT id FROM provisioning_jobs WHERE order_id=? AND status='queued' ORDER BY created_at DESC LIMIT 1",
-              )
-              .get(synced.orderId)
-          )?.id as string | undefined) ??
-          null;
-        if (jobId) {
-          await processSingleProvisioningJob(jobId);
+        (synced.purpose === "order" || synced.purpose === "order_batch");
+      if (isOrderOrBatch && synced.status === "succeeded" && timewebToken()) {
+        const jobIds = synced.jobIds?.length
+          ? synced.jobIds
+          : ((
+              await db()
+                .prepare(
+                  `SELECT pj.id
+                   FROM provisioning_jobs pj
+                   LEFT JOIN payment_orders po ON po.order_id=pj.order_id
+                   WHERE pj.status='queued'
+                     AND (pj.order_id=? OR po.payment_id=?)
+                   ORDER BY pj.created_at ASC`,
+                )
+                .all(synced.orderId ?? "", synced.paymentId)
+            ) as Array<{ id: string }>).map((row) => row.id);
+        for (const jobId of jobIds) {
+          await processSingleProvisioningJob(jobId).catch(() => null);
         }
       } else if (
         synced.matched &&
         synced.status === "succeeded" &&
         synced.purpose !== "order" &&
+        synced.purpose !== "order_batch" &&
         synced.credited &&
         synced.userId
       ) {

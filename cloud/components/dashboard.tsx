@@ -136,8 +136,8 @@ export function Dashboard({
         setAccount(next as Account);
         if (result.status === "succeeded") {
           setToast(
-            result.purpose === "order"
-              ? "Оплата заказа подтверждена, запускаем услугу…"
+            result.purpose === "order" || result.purpose === "order_batch"
+              ? "Оплата заказов подтверждена, запускаем услуги…"
               : "Оплата подтверждена, баланс пополнен.",
           );
         } else if (result.status === "canceled") {
@@ -412,6 +412,49 @@ export function Dashboard({
       setPayingOrderId(null);
     }
   }
+  async function payAllOrders(
+    orderIds: string[],
+    mode: "wallet" | "card" | "split" = "wallet",
+  ) {
+    setPayingOrderId("__all__");
+    try {
+      const result = await api(
+        "/api/orders/pay-all",
+        mode === "wallet"
+          ? { orderIds }
+          : { orderIds, mode, requestKey: clientUuid() },
+      );
+      if (result.confirmationUrl && typeof window !== "undefined") {
+        window.location.href = String(result.confirmationUrl);
+        return;
+      }
+      await refresh();
+      const paidCount = Number(result.paidCount ?? orderIds.length);
+      const failedCount = Number(result.failedCount ?? 0);
+      setToast(
+        failedCount > 0
+          ? `Оплачено заказов: ${paidCount}, по ${failedCount} оформлен возврат средств.`
+          : `Оплачены все заказы (${paidCount} шт.).`,
+      );
+    } catch (error) {
+      await refresh().catch(() => null);
+      setToast((error as Error).message);
+    } finally {
+      setPayingOrderId(null);
+    }
+  }
+  async function cancelBatchPayment(paymentId: string) {
+    setPayingOrderId(paymentId);
+    try {
+      await api("/api/orders/pay-all", { action: "cancel", paymentId });
+      await refresh();
+      setToast("Ожидающий платёж по заказам отменён.");
+    } catch (error) {
+      setToast((error as Error).message);
+    } finally {
+      setPayingOrderId(null);
+    }
+  }
   async function deleteOrder(orderId: string) {
     setDeletingOrderId(orderId);
     try {
@@ -438,9 +481,133 @@ export function Dashboard({
     return { text: "Черновик", green: false };
   }
   function ordersTable() {
+    const payableDrafts = !account.user.demo
+      ? account.orders.filter(
+          (order) => order.status === "draft" && !order.pendingPayment,
+        )
+      : [];
+    const pendingBatch = !account.user.demo
+      ? account.orders.find((order) => order.pendingPayment?.batch)?.pendingPayment
+      : undefined;
+    const batchTotal = payableDrafts.reduce(
+      (sum, order) => sum + order.amount,
+      0,
+    );
+    const canBatchWallet =
+      account.balance >= batchTotal || !account.yookassaEnabled;
+    const canBatchCard =
+      Boolean(account.yookassaEnabled) && account.balance < batchTotal;
+    const canBatchSplit = canBatchCard && account.balance > 0;
+    const batchBusy =
+      payingOrderId === "__all__" ||
+      (pendingBatch ? payingOrderId === pendingBatch.id : false);
+
     return account.orders.length ? (
-      <div className="table-scroll">
-        <table className="orders-table">
+      <>
+        {pendingBatch ? (
+          <div className="orders-checkout-bar">
+            <div className="orders-checkout-summary">
+              <strong>Ожидается оплата всех выбранных заказов</strong>
+              <span>
+                К оплате: {money(pendingBatch.amountRub)}
+                {pendingBatch.walletReservedRub > 0
+                  ? ` (+ ${money(pendingBatch.walletReservedRub)} с баланса)`
+                  : ""}
+              </span>
+            </div>
+            <div className="order-actions-group">
+              {pendingBatch.confirmationUrl && (
+                <a
+                  className="button button-small button-accent"
+                  href={pendingBatch.confirmationUrl}
+                >
+                  Перейти к оплате ({money(pendingBatch.amountRub)})
+                </a>
+              )}
+              <button
+                type="button"
+                className="button button-small button-outline"
+                disabled={batchBusy}
+                onClick={() => syncPendingPayment(pendingBatch.id)}
+              >
+                Проверить
+              </button>
+              <button
+                type="button"
+                className="button button-small button-order-delete"
+                disabled={batchBusy}
+                onClick={() => cancelBatchPayment(pendingBatch.id)}
+              >
+                Отменить платёж
+              </button>
+            </div>
+          </div>
+        ) : (
+          payableDrafts.length >= 2 && (
+            <div className="orders-checkout-bar">
+              <div className="orders-checkout-summary">
+                <strong>Весь заказ: {payableDrafts.length} позиции</strong>
+                <span>Итого к оплате: {money(batchTotal)}</span>
+              </div>
+              <div className="order-actions-group">
+                {canBatchWallet && (
+                  <button
+                    type="button"
+                    className={`button button-small ${
+                      account.balance >= batchTotal
+                        ? "button-accent"
+                        : "button-outline"
+                    }`}
+                    disabled={batchBusy}
+                    onClick={() =>
+                      payAllOrders(
+                        payableDrafts.map((o) => o.id),
+                        "wallet",
+                      )
+                    }
+                  >
+                    {payingOrderId === "__all__" && (
+                      <LoaderCircle size={14} className="spin" />
+                    )}
+                    Оплатить всё с баланса
+                  </button>
+                )}
+                {canBatchSplit && (
+                  <button
+                    type="button"
+                    className="button button-small button-accent"
+                    disabled={batchBusy}
+                    onClick={() =>
+                      payAllOrders(
+                        payableDrafts.map((o) => o.id),
+                        "split",
+                      )
+                    }
+                  >
+                    С баланса + картой
+                  </button>
+                )}
+                {canBatchCard && (
+                  <button
+                    type="button"
+                    className="button button-small button-outline"
+                    disabled={batchBusy}
+                    onClick={() =>
+                      payAllOrders(
+                        payableDrafts.map((o) => o.id),
+                        "card",
+                      )
+                    }
+                  >
+                    Оплатить всё картой
+                  </button>
+                )}
+              </div>
+            </div>
+          )
+        )}
+        <div className="table-scroll">
+          <table className="orders-table">
           <thead>
             <tr>
               <th>Заказ</th>
@@ -577,6 +744,7 @@ export function Dashboard({
           </tbody>
         </table>
       </div>
+      </>
     ) : (
       <Empty
         icon={<ShoppingBag />}

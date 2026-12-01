@@ -83,6 +83,8 @@ const ledgerEntriesQuery =
   "SELECT id,direction,amount_kopecks,kind,note,created_at AS createdAt FROM ledger_entries WHERE user_id=? ORDER BY created_at DESC LIMIT 30";
 const paymentsQuery =
   "SELECT id,provider,external_id AS externalId,amount_kopecks,purpose,order_id AS orderId,wallet_reserved_kopecks,refunded_kopecks,refund_status AS refundStatus,status,receipt_url AS receiptUrl,payload_json AS payloadJson,created_at AS createdAt FROM payments WHERE user_id=? ORDER BY created_at DESC LIMIT 50";
+const activeBatchPaymentOrdersQuery =
+  "SELECT po.order_id AS orderId,po.payment_id AS paymentId FROM payment_orders po JOIN payments p ON p.id=po.payment_id WHERE p.user_id=? AND p.purpose='order_batch' AND p.status IN ('pending','waiting_for_capture')";
 const serviceSubscriptionsQuery =
   "SELECT service_id AS serviceId,status,grace_until AS graceUntil,retail_kopecks AS retailKopecks,pending_retail_kopecks AS pendingRetailKopecks FROM subscriptions WHERE user_id=? AND service_id IS NOT NULL ORDER BY created_at ASC";
 
@@ -155,7 +157,7 @@ function parsePlainMetadata(raw: string | null): Record<string, unknown> | null 
 
 export async function accountFor(user: User): Promise<Account> {
   const sql = db();
-  const [serviceRows, orders, activity, credentials, balance, persons, keys, ledger, payments, subscriptions] = await batch(
+  const [serviceRows, orders, activity, credentials, balance, persons, keys, ledger, payments, batchLinks, subscriptions] = await batch(
     sql.prepare(
       "SELECT id,kind,name,status,price,renewal,details,address,auto_renew AS autoRenew,tw_resource_id AS twResourceId,metadata_json AS metadataJson FROM services WHERE user_id=? ORDER BY kind DESC,name",
     ).bind(user.id),
@@ -170,6 +172,7 @@ export async function accountFor(user: User): Promise<Account> {
       sql.prepare(sshKeysQuery).bind(user.id),
       sql.prepare(ledgerEntriesQuery).bind(user.id),
       sql.prepare(paymentsQuery).bind(user.id),
+      sql.prepare(activeBatchPaymentOrdersQuery).bind(user.id),
       sql.prepare(serviceSubscriptionsQuery).bind(user.id),
     ]),
   );
@@ -216,6 +219,18 @@ export async function accountFor(user: User): Promise<Account> {
       amountRub: number;
       walletReservedRub: number;
       confirmationUrl: string | null;
+      batch?: boolean;
+    }
+  >();
+  const pendingBatchByPaymentId = new Map<
+    string,
+    {
+      id: string;
+      status: string;
+      amountRub: number;
+      walletReservedRub: number;
+      confirmationUrl: string | null;
+      batch: true;
     }
   >();
   const paymentEntries: PaymentSummary[] = rawPaymentEntries.map(
@@ -231,23 +246,29 @@ export async function accountFor(user: User): Promise<Account> {
         Math.round(((wallet_reserved_kopecks || 0) / 100) * 100) / 100;
       const refundedRub =
         Math.round(((refunded_kopecks || 0) / 100) * 100) / 100;
-      if (
-        row.purpose === "order" &&
-        row.orderId &&
-        (row.status === "pending" || row.status === "waiting_for_capture") &&
-        !pendingOrderPayments.has(row.orderId)
-      ) {
+      const isPending =
+        row.status === "pending" || row.status === "waiting_for_capture";
+      if (isPending && (row.purpose === "order" || row.purpose === "order_batch")) {
         const parsedPayload = parsePlainMetadata(payloadJson ?? null);
         const confirmation = parsedPayload?.confirmation as
           | { confirmation_url?: string }
           | undefined;
-        pendingOrderPayments.set(row.orderId, {
+        const summary = {
           id: row.id,
           status: row.status,
           amountRub,
           walletReservedRub,
           confirmationUrl: confirmation?.confirmation_url ?? null,
-        });
+        };
+        if (
+          row.purpose === "order" &&
+          row.orderId &&
+          !pendingOrderPayments.has(row.orderId)
+        ) {
+          pendingOrderPayments.set(row.orderId, summary);
+        } else if (row.purpose === "order_batch") {
+          pendingBatchByPaymentId.set(row.id, { ...summary, batch: true });
+        }
       }
       return {
         ...row,
@@ -257,6 +278,15 @@ export async function accountFor(user: User): Promise<Account> {
       };
     },
   );
+  for (const link of (batchLinks?.results ?? []) as Array<{
+    orderId: string;
+    paymentId: string;
+  }>) {
+    const batchSummary = pendingBatchByPaymentId.get(link.paymentId);
+    if (batchSummary && !pendingOrderPayments.has(link.orderId)) {
+      pendingOrderPayments.set(link.orderId, batchSummary);
+    }
+  }
   const salesAllowed = salesEnabled();
   const yookassaEnabled = salesAllowed && Boolean(
     cloudSetting("YOOKASSA_SHOP_ID")?.trim() &&

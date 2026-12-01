@@ -2909,7 +2909,7 @@ describe("phase 5: launch readiness (Postbox, pilot caps, split pay/refunds, str
       CLOUD_SALES_ENABLED: "true",
       CLOUD_FIRST_RELEASE_ONLY: "true",
       CLOUD_PILOT_ALLOWED_EMAILS: "pilot@example.test",
-      CLOUD_PILOT_SPEND_CAP_RUB: "1500",
+      CLOUD_PILOT_SPEND_CAP_RUB: "1900",
       CLOUD_DEFAULT_MARKUP_PERCENT: "20",
     });
 
@@ -3549,5 +3549,104 @@ describe("phase 5: launch readiness (Postbox, pilot caps, split pay/refunds, str
     await maintenance();
     assert.equal(p5State.servers.has(Number(capVps.twResourceId)), false);
     assert.equal(p5State.servers.has(Number(vpsService.twResourceId)), true);
+
+    // 10. Batch checkout ("pay entire cart at once") with wallet 402 check, single YooKassa split payment,
+    // batch cancel reserve release, and partial failure partial YooKassa + wallet refund.
+    const batchTaken = await pilot.request("/api/orders", {
+      kind: "domain",
+      name: "taken-split.ru",
+      personId,
+      requestKey: "p5-batch-taken-ru",
+    });
+    const batchValid = await pilot.request("/api/orders", {
+      kind: "domain",
+      name: "batch-ok.ru",
+      personId,
+      requestKey: "p5-batch-valid-ru",
+    });
+    assert.equal(batchTaken.status, 200);
+    assert.equal(batchValid.status, 200);
+    const batchIds = [batchTaken.data.id, batchValid.data.id];
+
+    // Insufficient balance (120 RUB < 480 RUB) rejects batch wallet pay before debiting either order.
+    const batchWallet402 = await pilot.request("/api/orders/pay-all", {
+      orderIds: batchIds,
+      mode: "wallet",
+    });
+    assert.equal(batchWallet402.status, 402);
+    assert.equal((await pilot.request("/api/account")).data.balance, 120);
+
+    // Initiate single batch split checkout (120 wallet + 360 card).
+    const batchSplit1 = await pilot.request("/api/orders/pay-all", {
+      orderIds: batchIds,
+      mode: "split",
+      personId,
+      requestKey: "p5-batch-split-1",
+    });
+    assert.equal(batchSplit1.status, 200);
+    assert.equal(batchSplit1.data.batch, true);
+    assert.equal(batchSplit1.data.walletReservedRub, 120);
+    assert.equal(batchSplit1.data.amountRub, 360);
+    assert.equal((await pilot.request("/api/account")).data.balance, 0);
+
+    // UI shows batch pending bar and prevents deleting individual order while batch payment is active.
+    const ordersBarHtml = await pilot.request("/dashboard/orders");
+    assert.match(ordersBarHtml.data, /orders-checkout-bar/);
+    assert.equal(
+      (
+        await pilot.request(
+          `/api/orders?id=${encodeURIComponent(batchValid.data.id)}`,
+          undefined,
+          { method: "DELETE" },
+        )
+      ).status,
+      409,
+    );
+
+    // Cancel batch payment -> returns 120 RUB wallet reserve cleanly.
+    const batchCancel = await pilot.request("/api/orders/pay-all", {
+      action: "cancel",
+      paymentId: batchSplit1.data.paymentId,
+    });
+    assert.equal(batchCancel.status, 200);
+    assert.equal(batchCancel.data.balanceRub, 120);
+
+    // Re-initiate batch split -> YooKassa webhook settles both:
+    // batch-ok.ru activates; taken-split.ru fails & refunds 120 wallet + 120 card cleanly!
+    const batchSplit2 = await pilot.request("/api/orders/pay-all", {
+      orderIds: batchIds,
+      mode: "split",
+      personId,
+      requestKey: "p5-batch-split-2",
+    });
+    assert.equal(batchSplit2.status, 200);
+    const refundsBeforeBatch = p5YkRefunds.size;
+    const ykBatch = p5YkPayments.get(batchSplit2.data.externalId);
+    ykBatch.status = "succeeded";
+    ykBatch.paid = true;
+    const whBatch = await fetch(`${p5Base}/api/webhooks/yookassa`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "185.71.76.10",
+      },
+      body: JSON.stringify({
+        event: "payment.succeeded",
+        object: { id: ykBatch.id },
+      }),
+    });
+    assert.equal(whBatch.status, 200);
+
+    const accAfterBatch = (await pilot.request("/api/account")).data;
+    assert.equal(accAfterBatch.balance, 120); // taken-split.ru wallet reserve (120) returned
+    assert.ok(
+      accAfterBatch.services.some(
+        (s) => s.kind === "domain" && s.name === "batch-ok.ru",
+      ),
+    );
+    assert.equal(p5YkRefunds.size, refundsBeforeBatch + 1);
+    const batchCardRefund = [...p5YkRefunds.values()].at(-1);
+    assert.equal(batchCardRefund.payment_id, ykBatch.id);
+    assert.equal(batchCardRefund.amount.value, "120.00");
   });
 });

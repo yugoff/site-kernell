@@ -129,9 +129,15 @@ export async function DELETE(request: Request) {
 
     const pendingPayment = await db()
       .prepare(
-        "SELECT id FROM payments WHERE order_id=? AND user_id=? AND status IN ('pending','waiting_for_capture') LIMIT 1",
+        `SELECT id FROM payments
+         WHERE user_id=? AND status IN ('pending','waiting_for_capture')
+           AND (
+             order_id=?
+             OR id IN (SELECT payment_id FROM payment_orders WHERE order_id=?)
+           )
+         LIMIT 1`,
       )
-      .get(id, user.id);
+      .get(user.id, id, id);
     if (pendingPayment) {
       throw new ApiError(
         409,

@@ -282,6 +282,7 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
       status: local.status,
       credited: false,
       jobId: null as string | null,
+      jobIds: [] as string[],
     };
   }
 
@@ -308,7 +309,9 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
   const nowIso = new Date().toISOString();
   if (authoritative.status === "succeeded" && authoritative.paid === true) {
     const amountRub = Math.round(local.amount_kopecks / 100);
-    const isOrderPayment = local.purpose === "order" && Boolean(local.order_id);
+    const isOrderPayment =
+      (local.purpose === "order" && Boolean(local.order_id)) ||
+      local.purpose === "order_batch";
     const [updatePayment, entry] = await batch(
       sql
         .prepare(
@@ -351,143 +354,44 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
           ]),
     );
 
-    let claimedJobId: string | null = null;
-    if (isOrderPayment && local.order_id && updatePayment.meta.changes === 1) {
-      const order = await sql
-        .prepare(
-          "SELECT id,user_id,title,amount,status,kind,cost_amount,retail_amount,provider_payload FROM orders WHERE id=? AND user_id=?",
-        )
-        .get(local.order_id, local.user_id) as LocalOrderRow | undefined;
+    const claimedJobIds: string[] = [];
+    if (isOrderPayment && updatePayment.meta.changes === 1) {
+      const targets: Array<{
+        orderId: string;
+        cardKopecks: number;
+        walletReservedKopecks: number;
+      }> =
+        local.purpose === "order_batch"
+          ? ((
+              await sql
+                .prepare(
+                  "SELECT order_id AS orderId,card_kopecks AS cardKopecks,wallet_reserved_kopecks AS walletReservedKopecks FROM payment_orders WHERE payment_id=?",
+                )
+                .all(local.id)
+            ) as Array<{
+              orderId: string;
+              cardKopecks: number;
+              walletReservedKopecks: number;
+            }>)
+          : [
+              {
+                orderId: local.order_id!,
+                cardKopecks: local.amount_kopecks,
+                walletReservedKopecks: local.wallet_reserved_kopecks,
+              },
+            ];
 
-      if (order && order.status === "draft") {
-        const parsedPayload = parseJsonObject(order.provider_payload);
-        const plan = await resolveOrderClaimPlan(local.user_id, order, parsedPayload);
-        const subscriptionId = randomUUID();
-        const jobId = randomUUID();
-
-        const [claimOrder] = await batch(
-          sql
-            .prepare(
-              "UPDATE orders SET status='paid',provider_payload=?,updated_at=? WHERE id=? AND user_id=? AND status='draft'",
-            )
-            .bind(plan.payloadJson, plan.nowIso, order.id, local.user_id),
-          sql
-            .prepare(
-              "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE changes()=1 ON CONFLICT(user_id,idempotency_key) DO NOTHING",
-            )
-            .bind(
-              randomUUID(),
-              local.user_id,
-              "debit",
-              local.amount_kopecks,
-              "order_charge",
-              "order",
-              order.id,
-              `order:${order.id}:${local.id}`,
-              `Оплата заказа картой: ${order.title}`,
-              plan.nowIso,
-            ),
-          ...(plan.skipSubscriptionCreate
-            ? []
-            : [
-                sql
-                  .prepare(
-                    "INSERT INTO subscriptions (id,user_id,service_id,order_id,kind,title,period,cost_kopecks,retail_kopecks,approved_retail_kopecks,status,next_charge_at,grace_until,auto_renew,created_at,updated_at) SELECT ?,?,NULL,?,?,?,?,?,?,?,'active',?,NULL,1,?,? WHERE changes()=1",
-                  )
-                  .bind(
-                    subscriptionId,
-                    local.user_id,
-                    order.id,
-                    plan.kind,
-                    order.title,
-                    plan.period,
-                    plan.costKopecks,
-                    plan.retailKopecks,
-                    plan.retailKopecks,
-                    plan.nextChargeAt,
-                    plan.nowIso,
-                    plan.nowIso,
-                  ),
-              ]),
-          sql
-            .prepare(
-              "INSERT INTO provisioning_jobs (id,order_id,user_id,kind,payload_json,status,attempts,last_error,next_run_at,created_at,updated_at) SELECT ?,?,?,?,?,'queued',0,NULL,?,?,? WHERE changes()=1",
-            )
-            .bind(
-              jobId,
-              order.id,
-              local.user_id,
-              plan.kind,
-              plan.payloadJson,
-              plan.now,
-              plan.nowIso,
-              plan.nowIso,
-            ),
-          activityStatement(
-            local.user_id,
-            `Оплачен заказ: ${order.title} (${plan.retailRub} ₽)`,
-            true,
-          ),
-          auditStatement(
-            local.user_id,
-            "order.paid",
-            "order",
-            order.id,
-            {
-              retailKopecks: plan.retailKopecks,
-              cardKopecks: local.amount_kopecks,
-              walletReservedKopecks: local.wallet_reserved_kopecks,
-              subscriptionId: plan.skipSubscriptionCreate ? null : subscriptionId,
-              jobId,
-              kind: plan.kind,
-            },
-            true,
-          ),
+      for (const item of targets) {
+        const jobId = await claimPaidOrderForYooKassaPayment(
+          sql,
+          local.user_id,
+          local.id,
+          item.orderId,
+          item.cardKopecks,
+          item.walletReservedKopecks,
+          nowIso,
         );
-
-        if (claimOrder.meta.changes === 1) {
-          claimedJobId = jobId;
-        }
-      }
-
-      if (!claimedJobId) {
-        await batch(
-          ...(local.wallet_reserved_kopecks > 0
-            ? [
-                sql
-                  .prepare(
-                    "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,idempotency_key) DO NOTHING",
-                  )
-                  .bind(
-                    randomUUID(),
-                    local.user_id,
-                    "credit",
-                    local.wallet_reserved_kopecks,
-                    "order_reserve_release",
-                    "payment",
-                    local.id,
-                    `release:${local.id}`,
-                    "Возврат резерва баланса: заказ уже не в статусе черновика",
-                    nowIso,
-                  ),
-              ]
-            : []),
-          activityStatement(
-            local.user_id,
-            `Средства зачислены на баланс: заказ уже недоступен для оплаты (${amountRub} ₽)`,
-          ),
-          auditStatement(
-            local.user_id,
-            "billing.order_payment_kept_in_wallet",
-            "payment",
-            local.id,
-            {
-              orderId: local.order_id,
-              amountKopecks: local.amount_kopecks,
-              walletReleasedKopecks: local.wallet_reserved_kopecks,
-            },
-          ),
-        );
+        if (jobId) claimedJobIds.push(jobId);
       }
     }
 
@@ -499,18 +403,21 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
       orderId: local.order_id,
       status: "succeeded",
       credited: entry.meta.changes === 1,
-      jobId: claimedJobId,
+      jobId: claimedJobIds[0] ?? null,
+      jobIds: claimedJobIds,
     };
   }
 
   if (authoritative.status === "canceled") {
+    const isOrderOrBatch =
+      local.purpose === "order" || local.purpose === "order_batch";
     await batch(
       sql
         .prepare(
           "UPDATE payments SET status='canceled',payload_json=?,updated_at=? WHERE id=? AND status NOT IN ('succeeded','canceled')",
         )
         .bind(JSON.stringify(authoritative), nowIso, local.id),
-      ...(local.purpose === "order" && local.wallet_reserved_kopecks > 0
+      ...(isOrderOrBatch && local.wallet_reserved_kopecks > 0
         ? [
             sql
               .prepare(
@@ -532,7 +439,7 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
         : []),
       auditStatement(
         local.user_id,
-        local.purpose === "order"
+        isOrderOrBatch
           ? "billing.order_payment_canceled"
           : "billing.topup_canceled",
         "payment",
@@ -540,8 +447,9 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
         {
           externalId: authoritative.id,
           reason: authoritative.cancellation_details?.reason ?? null,
-          walletReleasedKopecks:
-            local.purpose === "order" ? local.wallet_reserved_kopecks : 0,
+          walletReleasedKopecks: isOrderOrBatch
+            ? local.wallet_reserved_kopecks
+            : 0,
         },
         true,
       ),
@@ -568,7 +476,162 @@ export async function syncYooKassaPayment(externalPaymentId: string) {
     status: authoritative.status,
     credited: false,
     jobId: null as string | null,
+    jobIds: [] as string[],
   };
+}
+
+async function claimPaidOrderForYooKassaPayment(
+  sql: ReturnType<typeof db>,
+  userId: string,
+  paymentId: string,
+  orderId: string,
+  cardKopecks: number,
+  walletReservedKopecks: number,
+  fallbackNowIso: string,
+): Promise<string | null> {
+  const order = (await sql
+    .prepare(
+      "SELECT id,user_id,title,amount,status,kind,cost_amount,retail_amount,provider_payload FROM orders WHERE id=? AND user_id=?",
+    )
+    .get(orderId, userId)) as LocalOrderRow | undefined;
+
+  let claimedJobId: string | null = null;
+  if (order && order.status === "draft") {
+    const parsedPayload = parseJsonObject(order.provider_payload);
+    const plan = await resolveOrderClaimPlan(userId, order, parsedPayload);
+    const subscriptionId = randomUUID();
+    const jobId = randomUUID();
+
+    const [claimOrder] = await batch(
+      sql
+        .prepare(
+          "UPDATE orders SET status='paid',provider_payload=?,updated_at=? WHERE id=? AND user_id=? AND status='draft'",
+        )
+        .bind(plan.payloadJson, plan.nowIso, order.id, userId),
+      ...(cardKopecks > 0
+        ? [
+            sql
+              .prepare(
+                "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE changes()=1 ON CONFLICT(user_id,idempotency_key) DO NOTHING",
+              )
+              .bind(
+                randomUUID(),
+                userId,
+                "debit",
+                cardKopecks,
+                "order_charge",
+                "order",
+                order.id,
+                `order:${order.id}:${paymentId}`,
+                `Оплата заказа картой: ${order.title}`,
+                plan.nowIso,
+              ),
+          ]
+        : []),
+      ...(plan.skipSubscriptionCreate
+        ? []
+        : [
+            sql
+              .prepare(
+                "INSERT INTO subscriptions (id,user_id,service_id,order_id,kind,title,period,cost_kopecks,retail_kopecks,approved_retail_kopecks,status,next_charge_at,grace_until,auto_renew,created_at,updated_at) SELECT ?,?,NULL,?,?,?,?,?,?,?,'active',?,NULL,1,?,? WHERE changes()=1",
+              )
+              .bind(
+                subscriptionId,
+                userId,
+                order.id,
+                plan.kind,
+                order.title,
+                plan.period,
+                plan.costKopecks,
+                plan.retailKopecks,
+                plan.retailKopecks,
+                plan.nextChargeAt,
+                plan.nowIso,
+                plan.nowIso,
+              ),
+          ]),
+      sql
+        .prepare(
+          "INSERT INTO provisioning_jobs (id,order_id,user_id,kind,payload_json,status,attempts,last_error,next_run_at,created_at,updated_at) SELECT ?,?,?,?,?,'queued',0,NULL,?,?,? WHERE changes()=1",
+        )
+        .bind(
+          jobId,
+          order.id,
+          userId,
+          plan.kind,
+          plan.payloadJson,
+          plan.now,
+          plan.nowIso,
+          plan.nowIso,
+        ),
+      activityStatement(
+        userId,
+        `Оплачен заказ: ${order.title} (${plan.retailRub} ₽)`,
+        true,
+      ),
+      auditStatement(
+        userId,
+        "order.paid",
+        "order",
+        order.id,
+        {
+          retailKopecks: plan.retailKopecks,
+          cardKopecks,
+          walletReservedKopecks,
+          subscriptionId: plan.skipSubscriptionCreate ? null : subscriptionId,
+          jobId,
+          kind: plan.kind,
+        },
+        true,
+      ),
+    );
+
+    if (claimOrder.meta.changes === 1) {
+      claimedJobId = jobId;
+    }
+  }
+
+  if (!claimedJobId) {
+    const cardRub = Math.round((cardKopecks / 100) * 100) / 100;
+    await batch(
+      ...(walletReservedKopecks > 0
+        ? [
+            sql
+              .prepare(
+                "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,idempotency_key) DO NOTHING",
+              )
+              .bind(
+                randomUUID(),
+                userId,
+                "credit",
+                walletReservedKopecks,
+                "order_reserve_release",
+                "payment",
+                paymentId,
+                `release:${paymentId}:${orderId}`,
+                "Возврат резерва баланса: заказ уже не в статусе черновика",
+                fallbackNowIso,
+              ),
+          ]
+        : []),
+      activityStatement(
+        userId,
+        `Средства зачислены на баланс: заказ уже недоступен для оплаты (${cardRub} ₽)`,
+      ),
+      auditStatement(
+        userId,
+        "billing.order_payment_kept_in_wallet",
+        "payment",
+        paymentId,
+        {
+          orderId,
+          amountKopecks: cardKopecks,
+          walletReleasedKopecks: walletReservedKopecks,
+        },
+      ),
+    );
+  }
+  return claimedJobId;
 }
 
 /**
@@ -690,11 +753,19 @@ export async function syncYooKassaRefund(externalRefundId: string) {
          SELECT ?,p.user_id,'debit',?,'refund_debit','payment',p.id,?,?,?
          FROM payments p
          WHERE p.id=? AND changes()=1
-           AND (p.purpose!='order' OR NOT EXISTS (
-             SELECT 1 FROM ledger_entries e
-             WHERE e.user_id=p.user_id AND e.direction='debit' AND e.kind='order_charge'
-               AND e.idempotency_key='order:'||p.order_id||':'||p.id
-           ))
+           AND (
+             p.purpose NOT IN ('order','order_batch')
+             OR (p.purpose='order' AND NOT EXISTS (
+               SELECT 1 FROM ledger_entries e
+               WHERE e.user_id=p.user_id AND e.direction='debit' AND e.kind='order_charge'
+                 AND e.idempotency_key='order:'||p.order_id||':'||p.id
+             ))
+             OR (p.purpose='order_batch' AND NOT EXISTS (
+               SELECT 1 FROM ledger_entries e
+               WHERE e.user_id=p.user_id AND e.direction='debit' AND e.kind='order_charge'
+                 AND e.idempotency_key LIKE 'order:%:'||p.id
+             ))
+           )
          ON CONFLICT(user_id,idempotency_key) DO NOTHING`,
       )
       .bind(
@@ -787,6 +858,7 @@ export async function syncUserPaymentById(userId: string, paymentId: string) {
       status: row.status,
       credited: false,
       jobId: null as string | null,
+      jobIds: [] as string[],
     };
   }
   return syncYooKassaPayment(row.external_id);
@@ -968,11 +1040,7 @@ export async function createOrderYooKassaPayment(
     };
   }
 
-  const activeOther = (await sql
-    .prepare(
-      "SELECT id FROM payments WHERE order_id=? AND status IN ('pending','waiting_for_capture') LIMIT 1",
-    )
-    .get(order.id)) as { id: string } | undefined;
+  const activeOther = await hasActiveOrderPayment(sql, order.id);
   if (activeOther) {
     throw new ApiError(
       409,
@@ -1193,27 +1261,30 @@ export async function createOrderYooKassaPayment(
 }
 
 /**
- * Cancels an awaiting card/split payment on an order and releases reserved wallet balance.
+ * Checks whether an order already participates in an active pending payment
+ * (either directly or inside an order batch).
  */
-export async function cancelPendingOrderPayment(user: User, orderId: string) {
-  if (!salesEnabled()) {
-    throw new ApiError(503, "Управление платежами пока отключено.");
-  }
-  const sql = db();
-  const pending = (await sql
+async function hasActiveOrderPayment(sql: ReturnType<typeof db>, orderId: string) {
+  const row = await sql
     .prepare(
-      "SELECT id,external_id,wallet_reserved_kopecks,status FROM payments WHERE user_id=? AND order_id=? AND purpose='order' AND status IN ('pending','waiting_for_capture') LIMIT 1",
+      `SELECT id FROM payments
+       WHERE status IN ('pending','waiting_for_capture')
+         AND (
+           order_id=?
+           OR id IN (SELECT payment_id FROM payment_orders WHERE order_id=?)
+         )
+       LIMIT 1`,
     )
-    .get(user.id, orderId)) as
-    | Pick<
-        LocalPaymentRow,
-        "id" | "external_id" | "wallet_reserved_kopecks" | "status"
-      >
-    | undefined;
-  if (!pending) {
-    throw new ApiError(404, "Активный ожидающий платёж по заказу не найден.");
-  }
+    .get(orderId, orderId);
+  return Boolean(row);
+}
 
+async function cancelPendingPaymentRow(
+  sql: ReturnType<typeof db>,
+  user: User,
+  pending: Pick<LocalPaymentRow, "id" | "external_id" | "wallet_reserved_kopecks" | "status">,
+  auditContext: Record<string, unknown>,
+) {
   if (pending.external_id && yookassaConfigured()) {
     const remote = await getYooKassaPayment(pending.external_id);
     if (remote.status === "succeeded" && remote.paid === true) {
@@ -1252,18 +1323,14 @@ export async function cancelPendingOrderPayment(user: User, orderId: string) {
             ),
         ]
       : []),
-    activityStatement(
-      user.id,
-      "Отменена незавершённая оплата заказа",
-      true,
-    ),
+    activityStatement(user.id, "Отменена незавершённая оплата заказа", true),
     auditStatement(
       user.id,
       "billing.order_payment_canceled",
       "payment",
       pending.id,
       {
-        orderId,
+        ...auditContext,
         walletReleasedKopecks: pending.wallet_reserved_kopecks,
       },
       true,
@@ -1275,6 +1342,552 @@ export async function cancelPendingOrderPayment(user: User, orderId: string) {
     canceledPaymentId: pending.id,
     balanceRub: await ledgerBalanceRub(user.id),
   };
+}
+
+/**
+ * Cancels an awaiting card/split payment on an order (or batch containing it)
+ * and releases reserved wallet balance.
+ */
+export async function cancelPendingOrderPayment(user: User, orderId: string) {
+  if (!salesEnabled()) {
+    throw new ApiError(503, "Управление платежами пока отключено.");
+  }
+  const sql = db();
+  const pending = (await sql
+    .prepare(
+      `SELECT id,external_id,wallet_reserved_kopecks,status
+       FROM payments
+       WHERE user_id=? AND status IN ('pending','waiting_for_capture')
+         AND (
+           (order_id=? AND purpose='order')
+           OR (purpose='order_batch' AND id IN (SELECT payment_id FROM payment_orders WHERE order_id=?))
+         )
+       LIMIT 1`,
+    )
+    .get(user.id, orderId, orderId)) as
+    | Pick<
+        LocalPaymentRow,
+        "id" | "external_id" | "wallet_reserved_kopecks" | "status"
+      >
+    | undefined;
+  if (!pending) {
+    throw new ApiError(404, "Активный ожидающий платёж по заказу не найден.");
+  }
+  return cancelPendingPaymentRow(sql, user, pending, { orderId });
+}
+
+/**
+ * Cancels an awaiting batch payment by its payment ID.
+ */
+export async function cancelPendingBatchPayment(user: User, paymentId: string) {
+  if (!salesEnabled()) {
+    throw new ApiError(503, "Управление платежами пока отключено.");
+  }
+  const sql = db();
+  const pending = (await sql
+    .prepare(
+      "SELECT id,external_id,wallet_reserved_kopecks,status FROM payments WHERE id=? AND user_id=? AND purpose='order_batch' AND status IN ('pending','waiting_for_capture') LIMIT 1",
+    )
+    .get(paymentId, user.id)) as
+    | Pick<
+        LocalPaymentRow,
+        "id" | "external_id" | "wallet_reserved_kopecks" | "status"
+      >
+    | undefined;
+  if (!pending) {
+    throw new ApiError(404, "Активный ожидающий платёж не найден.");
+  }
+  return cancelPendingPaymentRow(sql, user, pending, { batchPaymentId: paymentId });
+}
+
+async function prepareOrderRowForPayment(
+  sql: ReturnType<typeof db>,
+  user: User,
+  order: LocalOrderRow,
+  options: { personId?: string; skipPilotCapCheck?: boolean } = {},
+) {
+  const parsedPayload = parseJsonObject(order.provider_payload);
+  const kind =
+    order.kind || (order.title.startsWith("Домен") ? "domain" : "vps");
+  if (!isOrderKindEnabledForRelease(kind)) {
+    throw new ApiError(403, "В первом релизе доступны только VPS и домены.");
+  }
+
+  const action =
+    parsedPayload.action === "prolong" || parsedPayload.action === "transfer"
+      ? parsedPayload.action
+      : "register";
+  const isRenewalOrder = kind === "domain" && action === "prolong";
+  if (!isRenewalOrder && !newPurchasesEnabled()) {
+    throw new ApiError(503, "Новые покупки временно приостановлены.");
+  }
+
+  if (kind === "domain" && timewebToken() && action === "register") {
+    let personId =
+      options.personId?.trim() ||
+      (typeof parsedPayload.personId === "string"
+        ? parsedPayload.personId.trim()
+        : "");
+    if (!personId) {
+      const latest = (await sql
+        .prepare(
+          "SELECT id FROM domain_persons WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(user.id)) as { id: string } | undefined;
+      personId = latest?.id ?? "";
+    }
+    if (!personId) {
+      throw new ApiError(
+        400,
+        "Перед оплатой регистрации домена добавьте профиль администратора домена в разделе «Настройки».",
+      );
+    }
+    const ownedPerson = (await sql
+      .prepare("SELECT id FROM domain_persons WHERE id=? AND user_id=?")
+      .get(personId, user.id)) as { id: string } | undefined;
+    if (!ownedPerson) {
+      throw new ApiError(
+        404,
+        "Выбранный профиль администратора домена не найден.",
+      );
+    }
+    parsedPayload.personId = personId;
+  }
+
+  const plan = await resolveOrderClaimPlan(user.id, order, parsedPayload);
+  if (plan.retailKopecks <= 0) {
+    throw new ApiError(400, "Некорректная сумма заказа.");
+  }
+  if (!options.skipPilotCapCheck) {
+    await assertPilotSpendAvailable(plan.costKopecks / 100);
+  }
+
+  const personId =
+    typeof parsedPayload.personId === "string" ? parsedPayload.personId : null;
+
+  return { order, parsedPayload, personId, plan };
+}
+
+async function prepareBatchOrdersForPayment(
+  user: User,
+  options: { orderIds?: string[]; personId?: string } = {},
+) {
+  if (user.demo) {
+    throw new ApiError(
+      400,
+      "В демокабинете заказы не оплачиваются с реального баланса.",
+    );
+  }
+  if (!user.emailVerified) {
+    throw new ApiError(
+      403,
+      "Подтвердите email в разделе «Настройки» перед оплатой заказа.",
+    );
+  }
+  if (!salesEnabled()) throw new ApiError(503, "Оплата заказов пока отключена.");
+  assertPilotUserAccess(user.email);
+
+  const sql = db();
+  const rows = (await sql
+    .prepare(
+      "SELECT id,user_id,title,amount,status,kind,cost_amount,retail_amount,provider_payload FROM orders WHERE user_id=? AND status='draft' ORDER BY created ASC",
+    )
+    .all(user.id)) as LocalOrderRow[];
+
+  const filterSet = options.orderIds?.length ? new Set(options.orderIds) : null;
+  const candidates = filterSet
+    ? rows.filter((r) => filterSet.has(r.id))
+    : rows;
+
+  if (!candidates.length) {
+    throw new ApiError(400, "Нет неоплаченных заказов для оплаты.");
+  }
+  if (filterSet && candidates.length !== filterSet.size) {
+    throw new ApiError(
+      409,
+      "Часть выбранных заказов уже оплачена или удалена. Обновите страницу.",
+    );
+  }
+
+  const prepared = [];
+  let totalRetailKopecks = 0;
+  let totalCostKopecks = 0;
+  for (const order of candidates) {
+    if (await hasActiveOrderPayment(sql, order.id)) {
+      throw new ApiError(
+        409,
+        `По заказу «${order.title}» уже есть незавершённый платёж в ЮKassa. Завершите или отмените его.`,
+      );
+    }
+    const item = await prepareOrderRowForPayment(sql, user, order, {
+      personId: options.personId,
+      skipPilotCapCheck: true,
+    });
+    totalRetailKopecks += item.plan.retailKopecks;
+    totalCostKopecks += item.plan.costKopecks;
+    prepared.push(item);
+  }
+
+  await assertPilotSpendAvailable(totalCostKopecks / 100);
+  return { prepared, totalRetailKopecks, totalCostKopecks };
+}
+
+/**
+ * Pays all selected (or all draft) orders atomically from the user's wallet balance.
+ */
+export async function payOrdersFromWalletBatch(
+  user: User,
+  options: { orderIds?: string[]; personId?: string } = {},
+) {
+  const { prepared, totalRetailKopecks } = await prepareBatchOrdersForPayment(
+    user,
+    options,
+  );
+  const sql = db();
+  const balanceRow = (await sql
+    .prepare(ledgerBalanceQuery)
+    .get(user.id)) as { balance_kopecks: number } | undefined;
+  const balanceKopecks = Math.max(0, Number(balanceRow?.balance_kopecks ?? 0));
+  const totalRub = Math.round(totalRetailKopecks / 100);
+  const availRub = Math.round(balanceKopecks / 100);
+
+  if (balanceKopecks < totalRetailKopecks) {
+    throw new ApiError(
+      402,
+      `Недостаточно средств на балансе для оплаты всех заказов. Требуется ${totalRub} ₽, доступно ${availRub} ₽.`,
+    );
+  }
+
+  const items: Array<{
+    orderId: string;
+    title: string;
+    status: string;
+    alreadyPaid: boolean;
+    jobId: string | null;
+  }> = [];
+
+  for (const entry of prepared) {
+    const res = await payOrderFromWallet(user, entry.order.id, {
+      personId: entry.personId ?? options.personId,
+    });
+    items.push({
+      orderId: res.orderId,
+      title: entry.order.title,
+      status: res.status,
+      alreadyPaid: res.alreadyPaid,
+      jobId: res.jobId,
+    });
+  }
+
+  return {
+    ok: true as const,
+    mode: "wallet" as const,
+    orders: items,
+    totalRub,
+    balanceRub: await ledgerBalanceRub(user.id),
+  };
+}
+
+/**
+ * Initiates a single YooKassa checkout (optionally reserving wallet balance first)
+ * covering multiple draft orders at once.
+ */
+export async function createBatchOrderYooKassaPayment(
+  user: User,
+  requestKey: string,
+  options: { orderIds?: string[]; useBalance?: boolean; personId?: string } = {},
+) {
+  if (!/^[\w-]{10,80}$/.test(requestKey)) {
+    throw new ApiError(400, "Обновите страницу и повторите попытку.");
+  }
+
+  const sql = db();
+  const existingByKey = (await sql
+    .prepare(
+      "SELECT id,external_id,amount_kopecks,wallet_reserved_kopecks,status,payload_json,provider_request_key FROM payments WHERE user_id=? AND request_key=?",
+    )
+    .get(user.id, requestKey)) as
+    | (Pick<
+        LocalPaymentRow,
+        | "id"
+        | "external_id"
+        | "amount_kopecks"
+        | "wallet_reserved_kopecks"
+        | "status"
+        | "payload_json"
+      > & { provider_request_key: string | null })
+    | undefined;
+
+  if (existingByKey?.external_id) {
+    const parsed = parseJsonObject(existingByKey.payload_json);
+    const confirmation = parsed.confirmation as
+      | { confirmation_url?: string }
+      | undefined;
+    return {
+      mode: "card" as const,
+      batch: true as const,
+      paymentId: existingByKey.id,
+      externalId: existingByKey.external_id,
+      status: existingByKey.status,
+      amountRub: Math.round((existingByKey.amount_kopecks / 100) * 100) / 100,
+      walletReservedRub:
+        Math.round((existingByKey.wallet_reserved_kopecks / 100) * 100) / 100,
+      confirmationUrl: confirmation?.confirmation_url ?? null,
+      synced: null,
+    };
+  }
+
+  const { prepared, totalRetailKopecks } = await prepareBatchOrdersForPayment(
+    user,
+    options,
+  );
+  if (!yookassaConfigured()) {
+    throw new ApiError(503, "Приём платежей через ЮKassa пока не настроен.");
+  }
+
+  let walletReserveKopecks = 0;
+  if (options.useBalance) {
+    const balanceRow = (await sql
+      .prepare(ledgerBalanceQuery)
+      .get(user.id)) as { balance_kopecks: number } | undefined;
+    const balanceKopecks = Math.max(0, Number(balanceRow?.balance_kopecks ?? 0));
+    if (balanceKopecks >= totalRetailKopecks) {
+      return await payOrdersFromWalletBatch(user, options);
+    }
+    if (balanceKopecks > 0 && totalRetailKopecks > MIN_CARD_PAYMENT_KOPECKS) {
+      walletReserveKopecks = Math.min(
+        balanceKopecks,
+        totalRetailKopecks - MIN_CARD_PAYMENT_KOPECKS,
+      );
+    }
+  }
+
+  const cardKopecks = totalRetailKopecks - walletReserveKopecks;
+  if (cardKopecks < MIN_CARD_PAYMENT_KOPECKS) {
+    throw new ApiError(400, "Сумма оплаты картой должна быть не менее 1 ₽.");
+  }
+
+  let remainingReserve = walletReserveKopecks;
+  const allocations = prepared.map((item) => {
+    const walletPart = Math.min(remainingReserve, item.plan.retailKopecks);
+    remainingReserve -= walletPart;
+    return {
+      ...item,
+      walletPart,
+      cardPart: item.plan.retailKopecks - walletPart,
+    };
+  });
+
+  const proposedId = randomUUID();
+  const nowIso = new Date().toISOString();
+  const activeGuardClauses = allocations
+    .map(
+      () =>
+        `AND EXISTS (SELECT 1 FROM orders WHERE id=? AND user_id=? AND status='draft')
+         AND NOT EXISTS (SELECT 1 FROM payments WHERE order_id=? AND status IN ('pending','waiting_for_capture'))
+         AND NOT EXISTS (SELECT 1 FROM payment_orders po JOIN payments p ON p.id=po.payment_id WHERE po.order_id=? AND p.status IN ('pending','waiting_for_capture'))`,
+    )
+    .join(" ");
+  const activeGuardParams: Array<string> = [];
+  for (const item of allocations) {
+    activeGuardParams.push(item.order.id, user.id, item.order.id, item.order.id);
+  }
+
+  await batch(
+    sql
+      .prepare(
+        `INSERT INTO payments (id,user_id,provider,external_id,amount_kopecks,purpose,order_id,wallet_reserved_kopecks,status,receipt_url,payload_json,created_at,updated_at,request_key,provider_request_key)
+         SELECT ?,?,'yookassa',NULL,?,'order_batch',NULL,?,'pending',NULL,NULL,?,?,?,?
+         WHERE (? = 0 OR (${ledgerBalanceQuery}) >= ?) ${activeGuardClauses}
+         ON CONFLICT(user_id,request_key) WHERE request_key IS NOT NULL DO NOTHING`,
+      )
+      .bind(
+        proposedId,
+        user.id,
+        cardKopecks,
+        walletReserveKopecks,
+        nowIso,
+        nowIso,
+        requestKey,
+        proposedId,
+        walletReserveKopecks,
+        user.id,
+        walletReserveKopecks,
+        ...activeGuardParams,
+      ),
+    ...allocations.flatMap((item) => [
+      sql
+        .prepare(
+          "UPDATE orders SET provider_payload=?,updated_at=? WHERE id=? AND user_id=? AND status='draft' AND EXISTS (SELECT 1 FROM payments WHERE id=? AND status='pending')",
+        )
+        .bind(item.plan.payloadJson, nowIso, item.order.id, user.id, proposedId),
+      sql
+        .prepare(
+          "INSERT INTO payment_orders (payment_id,order_id,retail_kopecks,wallet_reserved_kopecks,card_kopecks) SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM payments WHERE id=? AND status='pending') ON CONFLICT DO NOTHING",
+        )
+        .bind(
+          proposedId,
+          item.order.id,
+          item.plan.retailKopecks,
+          item.walletPart,
+          item.cardPart,
+          proposedId,
+        ),
+    ]),
+    ...(walletReserveKopecks > 0
+      ? [
+          sql
+            .prepare(
+              "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM payments WHERE id=? AND status='pending') ON CONFLICT(user_id,idempotency_key) DO NOTHING",
+            )
+            .bind(
+              randomUUID(),
+              user.id,
+              "debit",
+              walletReserveKopecks,
+              "order_reserve",
+              "payment",
+              proposedId,
+              `reserve:${proposedId}`,
+              `Резерв баланса на оплату заказов (${allocations.length} шт.)`,
+              nowIso,
+              proposedId,
+            ),
+        ]
+      : []),
+    auditStatement(
+      user.id,
+      "billing.order_batch_payment_initiated",
+      "payment",
+      proposedId,
+      {
+        orderIds: allocations.map((a) => a.order.id),
+        cardKopecks,
+        walletReserveKopecks,
+      },
+      true,
+    ),
+  );
+
+  const payment = (await sql
+    .prepare(
+      "SELECT id,external_id,amount_kopecks,wallet_reserved_kopecks,status,payload_json,provider_request_key FROM payments WHERE user_id=? AND request_key=?",
+    )
+    .get(user.id, requestKey)) as
+    | (Pick<
+        LocalPaymentRow,
+        | "id"
+        | "external_id"
+        | "amount_kopecks"
+        | "wallet_reserved_kopecks"
+        | "status"
+        | "payload_json"
+      > & { provider_request_key: string | null })
+    | undefined;
+
+  if (!payment) {
+    throw new ApiError(
+      409,
+      "Не удалось создать платёж: один из заказов или баланс изменились. Обновите страницу.",
+    );
+  }
+
+  if (payment.external_id) {
+    const parsed = parseJsonObject(payment.payload_json);
+    const confirmation = parsed.confirmation as
+      | { confirmation_url?: string }
+      | undefined;
+    return {
+      mode: "card" as const,
+      batch: true as const,
+      paymentId: payment.id,
+      externalId: payment.external_id,
+      status: payment.status,
+      amountRub: Math.round((payment.amount_kopecks / 100) * 100) / 100,
+      walletReservedRub:
+        Math.round((payment.wallet_reserved_kopecks / 100) * 100) / 100,
+      confirmationUrl: confirmation?.confirmation_url ?? null,
+      synced: null,
+    };
+  }
+
+  const cardRub = Math.round((payment.amount_kopecks / 100) * 100) / 100;
+  try {
+    const ykPayment = await createYooKassaPayment({
+      paymentId: payment.id,
+      amountKopecks: payment.amount_kopecks,
+      customerEmail: user.email,
+      returnUrl: `${publicOrigin()}/dashboard/orders?payment=${encodeURIComponent(payment.id)}`,
+      description: `Оплата заказов (${allocations.length} шт.) — Kernell Cloud`,
+      idempotenceKey: payment.provider_request_key ?? requestKey,
+    });
+
+    await sql
+      .prepare(
+        "UPDATE payments SET external_id=?,status=?,payload_json=?,updated_at=? WHERE id=? AND external_id IS NULL",
+      )
+      .run(
+        ykPayment.id,
+        ykPayment.status === "succeeded" ? "pending" : ykPayment.status,
+        JSON.stringify(ykPayment),
+        new Date().toISOString(),
+        payment.id,
+      );
+
+    let synced: Awaited<ReturnType<typeof syncYooKassaPayment>> | null = null;
+    if (ykPayment.status === "succeeded" && ykPayment.paid === true) {
+      synced = await syncYooKassaPayment(ykPayment.id);
+    }
+
+    return {
+      mode: "card" as const,
+      batch: true as const,
+      paymentId: payment.id,
+      externalId: ykPayment.id,
+      status: synced?.status ?? ykPayment.status,
+      amountRub: cardRub,
+      walletReservedRub:
+        Math.round((payment.wallet_reserved_kopecks / 100) * 100) / 100,
+      confirmationUrl: ykPayment.confirmation?.confirmation_url ?? null,
+      synced,
+    };
+  } catch (error) {
+    const failIso = new Date().toISOString();
+    await batch(
+      sql
+        .prepare(
+          "UPDATE payments SET status='failed',updated_at=? WHERE id=? AND external_id IS NULL",
+        )
+        .bind(failIso, payment.id),
+      ...(payment.wallet_reserved_kopecks > 0
+        ? [
+            sql
+              .prepare(
+                "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE changes()=1 ON CONFLICT(user_id,idempotency_key) DO NOTHING",
+              )
+              .bind(
+                randomUUID(),
+                user.id,
+                "credit",
+                payment.wallet_reserved_kopecks,
+                "order_reserve_release",
+                "payment",
+                payment.id,
+                `release:${payment.id}`,
+                "Возврат резерва баланса: ошибка создания платежа в ЮKassa",
+                failIso,
+              ),
+          ]
+        : []),
+    );
+    if (error instanceof YooKassaApiError) {
+      throw new ApiError(
+        error.statusCode === 503 ? 503 : 502,
+        "Не удалось создать платёж в ЮKassa. Попробуйте ещё раз.",
+      );
+    }
+    throw error;
+  }
 }
 
 /**
@@ -1291,12 +1904,7 @@ export async function payOrderFromWallet(
 
   const sql = db();
   const { order, personId, plan } = prep;
-  const activePayment = await sql
-    .prepare(
-      "SELECT id FROM payments WHERE order_id=? AND status IN ('pending','waiting_for_capture') LIMIT 1",
-    )
-    .get(order.id);
-  if (activePayment) {
+  if (await hasActiveOrderPayment(sql, order.id)) {
     throw new ApiError(
       409,
       "По этому заказу уже создан платёж в ЮKassa. Завершите или отмените его.",
@@ -1314,6 +1922,7 @@ export async function payOrderFromWallet(
          SELECT ?,?,?,?,?,?,?,?,?,?
          WHERE EXISTS (SELECT 1 FROM orders WHERE id=? AND user_id=? AND status='draft')
            AND NOT EXISTS (SELECT 1 FROM payments WHERE order_id=? AND status IN ('pending','waiting_for_capture'))
+           AND NOT EXISTS (SELECT 1 FROM payment_orders po JOIN payments p ON p.id=po.payment_id WHERE po.order_id=? AND p.status IN ('pending','waiting_for_capture'))
            AND (? IS NULL OR EXISTS (SELECT 1 FROM domain_persons WHERE id=? AND user_id=?))
            AND (${ledgerBalanceQuery}) >= ?
          ON CONFLICT(user_id,idempotency_key) DO NOTHING`,
@@ -1331,6 +1940,7 @@ export async function payOrderFromWallet(
         plan.nowIso,
         order.id,
         user.id,
+        order.id,
         order.id,
         personId,
         personId,
@@ -1428,12 +2038,7 @@ export async function payOrderFromWallet(
     if (status !== "draft") {
       throw new ApiError(400, "Этот заказ нельзя оплатить в текущем статусе.");
     }
-    const pendingNow = await sql
-      .prepare(
-        "SELECT id FROM payments WHERE order_id=? AND status IN ('pending','waiting_for_capture') LIMIT 1",
-      )
-      .get(order.id);
-    if (pendingNow) {
+    if (await hasActiveOrderPayment(sql, order.id)) {
       throw new ApiError(
         409,
         "По этому заказу уже создан платёж в ЮKassa. Завершите или отмените его.",
