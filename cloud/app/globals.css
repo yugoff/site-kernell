@@ -2882,22 +2882,29 @@ td {
   display: inline-flex;
   align-items: center;
   gap: 11px;
-  padding: 10px 14px 10px 12px;
-  border-radius: 999px;
-  background: var(--accent);
-  color: var(--paper);
-  border: 1px solid #4d1221;
-  box-shadow: 0 20px 38px -14px rgb(101 26 45 / 0.55),
-    0 6px 16px rgb(29 26 27 / 0.16);
+  padding: 9px 12px 9px 10px;
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  box-shadow: 0 14px 32px -12px rgb(29 26 27 / 0.2),
+    0 2px 6px rgb(29 26 27 / 0.06);
   transition: transform 180ms var(--ease-out),
-    background 180ms var(--ease-out),
+    border-color 180ms var(--ease-out),
     box-shadow 180ms var(--ease-out);
 }
 .floating-cart:hover {
-  background: #4e1322;
+  border-color: #ccb8be;
   transform: translateY(-2px);
-  box-shadow: 0 24px 44px -14px rgb(101 26 45 / 0.65),
-    0 8px 20px rgb(29 26 27 / 0.22);
+  box-shadow: 0 18px 36px -12px rgb(29 26 27 / 0.26),
+    0 4px 10px rgb(29 26 27 / 0.08);
+}
+.floating-cart:hover .floating-cart-icon {
+  background: var(--accent);
+  color: var(--paper);
+}
+.floating-cart:hover strong {
+  color: var(--accent);
 }
 .floating-cart:focus-visible {
   outline: 2px solid var(--accent);
@@ -2907,11 +2914,13 @@ td {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: rgb(255 253 249 / 0.14);
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  background: #e9dce0;
+  color: var(--accent);
   flex-shrink: 0;
+  transition: background 180ms var(--ease-out), color 180ms var(--ease-out);
 }
 .floating-cart-text {
   display: flex;
@@ -2919,14 +2928,16 @@ td {
   line-height: 1.1;
   gap: 2px;
 }
+.floating-cart-label {
+  font-size: 10px;
+  color: var(--muted);
+}
 .floating-cart-text strong {
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: -0.015em;
-}
-.floating-cart-text small {
-  font-size: 11px;
-  color: rgb(255 253 249 / 0.82);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  transition: color 180ms var(--ease-out);
 }
 .floating-cart-badge {
   display: inline-flex;
@@ -2935,10 +2946,11 @@ td {
   min-width: 24px;
   height: 24px;
   padding: 0 7px;
-  border-radius: 999px;
-  background: var(--paper);
+  border-radius: 6px;
+  background: #f3ece7;
+  border: 1px solid var(--rule);
   color: var(--accent);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
 }
@@ -3911,8 +3923,12 @@ td {
   .floating-cart {
     right: 16px;
     bottom: 16px;
-    padding: 8px 12px 8px 10px;
+    padding: 8px 10px 8px 9px;
     gap: 8px;
+  }
+  .floating-cart-icon {
+    width: 28px;
+    height: 28px;
   }
   .floating-cart-text strong {
     font-size: 12px;

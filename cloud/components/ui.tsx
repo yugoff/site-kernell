@@ -43,20 +43,24 @@ export function FloatingCart({
   href?: string;
 }) {
   if (count <= 0) return null;
+  const orderWord =
+    count === 1 ? "заказ" : count < 5 ? "заказа" : "заказов";
   return (
     <Link
       href={href}
       className="floating-cart"
-      aria-label={`Перейти в корзину заказов: ${count} на сумму ${money(totalRub)}`}
+      aria-label={`Перейти в корзину: ${count} ${orderWord} на сумму ${money(totalRub)}`}
     >
       <span className="floating-cart-icon" aria-hidden="true">
-        <ShoppingCart size={18} />
+        <ShoppingCart size={16} />
       </span>
       <span className="floating-cart-text">
-        <strong>Корзина</strong>
-        {totalRub > 0 && <small className="mono">{money(totalRub)}</small>}
+        <span className="floating-cart-label">корзина · {count} {orderWord}</span>
+        <strong>{totalRub > 0 ? money(totalRub) : "оформить"}</strong>
       </span>
-      <span className="floating-cart-badge mono">{count}</span>
+      <span className="floating-cart-badge mono" aria-hidden="true">
+        {count}
+      </span>
     </Link>
   );
 }
