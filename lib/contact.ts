@@ -1,6 +1,8 @@
 export const EMAIL = "info@kernell.ru";
 export const TELEGRAM_HANDLE = "@timm_ai";
 export const TELEGRAM_URL = "https://t.me/timm_ai";
+export const CLOUD_DOMAIN = "cloud.kernell.ru";
+export const CLOUD_URL = "https://cloud.kernell.ru";
 
 export function mailto(subject: string, body = "") {
   const params = new URLSearchParams({ subject, body });

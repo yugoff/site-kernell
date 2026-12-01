@@ -3,7 +3,7 @@
 import { useRef } from "react";
 import { gsap, ScrollTrigger, SplitText, useGSAP, MQ, safeHandler } from "./gsap";
 import { CopyButton } from "@/components/home/copy-button";
-import { EMAIL, LEGAL, MAIL_DISCUSS, TELEGRAM_HANDLE, TELEGRAM_URL } from "@/lib/contact";
+import { CLOUD_DOMAIN, CLOUD_URL, EMAIL, LEGAL, MAIL_DISCUSS, TELEGRAM_HANDLE, TELEGRAM_URL } from "@/lib/contact";
 
 /** Финал: заголовок появляется по буквам, кнопка «магнитом» тянется к курсору. */
 export function Outro() {
@@ -107,9 +107,14 @@ export function Outro() {
         <div className="k3-colophon">
           <span>© {new Date().getFullYear()} Kernell. Все права защищены.</span>
           <span>Москва — Екатеринбург · работаем удалённо по всей России</span>
-          <span className="k3-legal">
-            {LEGAL.name} · ИНН&nbsp;{LEGAL.inn} · ОГРНИП&nbsp;{LEGAL.ogrnip}
-          </span>
+          <div className="k3-legal">
+            <span>
+              {LEGAL.name} · ИНН&nbsp;{LEGAL.inn} · ОГРНИП&nbsp;{LEGAL.ogrnip}
+            </span>
+            <a href={CLOUD_URL} target="_blank" rel="noopener noreferrer">
+              облако · {CLOUD_DOMAIN} ↗
+            </a>
+          </div>
         </div>
       </div>
     </section>
