@@ -1,8 +1,15 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { requireUser } from "@cloud/lib/auth";
 import { accountFor } from "@cloud/lib/database";
 import { sections, type Section } from "@cloud/lib/catalog";
+import { NOINDEX_ROBOTS } from "@cloud/lib/seo";
 import { Dashboard } from "@cloud/components/dashboard";
+
+export const metadata: Metadata = {
+  title: "Личный кабинет",
+  robots: NOINDEX_ROBOTS,
+};
 
 export default async function DashboardPage({
   params,

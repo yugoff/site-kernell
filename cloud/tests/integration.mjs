@@ -248,6 +248,67 @@ test("public pages render and private data requires authentication", async () =>
   assert.equal(privatePage.headers.get("location"), "/login");
 });
 
+test("SEO endpoints, canonicals, JSON-LD, OG tags and noindex rules work properly", async () => {
+  const guest = client();
+
+  const robots = await guest.request("/robots.txt");
+  assert.equal(robots.status, 200);
+  assert.match(robots.data, /Disallow: \/api\//);
+  assert.match(robots.data, /Disallow: \/dashboard/);
+  assert.match(robots.data, /User-Agent: Yandex/i);
+  assert.match(robots.data, /Clean-param:/);
+  assert.match(robots.data, /Sitemap: https:\/\/cloud\.kernell\.ru\/sitemap\.xml/);
+
+  const sitemap = await guest.request("/sitemap.xml");
+  assert.equal(sitemap.status, 200);
+  for (const loc of [
+    "https://cloud.kernell.ru",
+    "https://cloud.kernell.ru/vps",
+    "https://cloud.kernell.ru/domains",
+    "https://cloud.kernell.ru/privacy",
+  ]) {
+    assert.ok(sitemap.data.includes(`<loc>${loc}</loc>`), loc);
+  }
+  assert.doesNotMatch(sitemap.data, /\/(login|register|dashboard|reset-password|verify-email)/);
+
+  const manifest = await guest.request("/manifest.webmanifest");
+  assert.equal(manifest.status, 200);
+
+  const ogImg = await fetch(`${base}/og-image.png`);
+  assert.equal(ogImg.status, 200);
+  await ogImg.body?.cancel();
+
+  const publicExpectations = [
+    ["/", "https://cloud.kernell.ru"],
+    ["/vps", "https://cloud.kernell.ru/vps"],
+    ["/domains", "https://cloud.kernell.ru/domains"],
+    ["/privacy", "https://cloud.kernell.ru/privacy"],
+  ];
+  for (const [route, canonical] of publicExpectations) {
+    const res = await guest.request(route);
+    assert.equal(res.status, 200, route);
+    assert.ok(res.data.includes(`<link rel="canonical" href="${canonical}"`), `${route} canonical`);
+    assert.match(res.data, /<meta name="robots" content="index, follow"/, `${route} robots`);
+    assert.match(res.data, /<meta property="og:image" content="https:\/\/cloud\.kernell\.ru\/og-image\.png"/, `${route} og:image`);
+    assert.match(res.data, /<meta name="twitter:card" content="summary_large_image"/, `${route} twitter card`);
+    assert.match(res.data, /<script type="application\/ld\+json">/, `${route} json-ld`);
+    assert.equal((res.data.match(/<h1[\s>]/g) || []).length, 1, `${route} single h1`);
+  }
+
+  for (const authRoute of ["/login", "/register", "/reset-password", "/verify-email"]) {
+    const res = await guest.request(authRoute);
+    assert.equal(res.status, 200, authRoute);
+    assert.match(res.data, /<meta name="robots" content="noindex, nofollow"/, `${authRoute} noindex`);
+  }
+
+  const apiRes = await guest.request("/api/catalog?category=vps");
+  assert.match(apiRes.headers.get("x-robots-tag") || "", /noindex/i);
+
+  const notFoundRes = await guest.request("/nonexistent-seo-page-check");
+  assert.equal(notFoundRes.status, 404);
+  assert.match(notFoundRes.data, /noindex/);
+});
+
 test("registration persists an isolated account, validates consent and protects session cookies", async () => {
   const user = client();
   assert.equal(

@@ -169,7 +169,7 @@ export function Footer() {
           <nav className="footer-nav" aria-label="Навигация в подвале">
             <Link href="/vps">vps-серверы</Link>
             <Link href="/domains">домены</Link>
-            <a href="https://kernell.ru">основной сайт</a>
+            <a href="https://kernell.ru">kernell.ru — AI и ML</a>
           </nav>
           <div className="footer-support">
             <span>поможем разобраться</span>

@@ -1,9 +1,45 @@
+import type { Metadata } from "next";
 import { Header, Footer } from "@cloud/components/ui";
+import { Breadcrumbs } from "@cloud/components/breadcrumbs";
+import { JsonLd } from "@cloud/components/json-ld";
+import { SITE_URL, breadcrumbSchema, pageMetadata } from "@cloud/lib/seo";
+
+export const metadata: Metadata = pageMetadata({
+  title: "Политика конфиденциальности",
+  description:
+    "Условия обработки данных, использования файлов cookie и работы с личным кабинетом Kernell Cloud.",
+  path: "/privacy",
+});
+
 export default function Privacy() {
+  const structuredData = {
+    "@context": "https://schema.org",
+    "@graph": [
+      breadcrumbSchema([
+        { name: "Главная", path: "/" },
+        { name: "Конфиденциальность", path: "/privacy" },
+      ]),
+      {
+        "@type": "WebPage",
+        "@id": `${SITE_URL}/privacy#webpage`,
+        url: `${SITE_URL}/privacy`,
+        name: "Политика конфиденциальности — Kernell Cloud",
+        inLanguage: "ru-RU",
+      },
+    ],
+  };
+
   return (
     <>
+      <JsonLd data={structuredData} />
       <Header />
       <main id="main" className="wrap legal-page">
+        <Breadcrumbs
+          items={[
+            { label: "Главная", href: "/" },
+            { label: "Конфиденциальность" },
+          ]}
+        />
         <p className="eyebrow">kernell cloud · предварительный просмотр</p>
         <h1>Ваши данные.</h1>
         <p>

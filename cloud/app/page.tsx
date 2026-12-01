@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import {
   Box,
@@ -10,12 +11,59 @@ import {
 } from "lucide-react";
 import { Header, Footer, DemoButton } from "@cloud/components/ui";
 import { DomainSearch, PlanCards } from "@cloud/components/catalog";
+import { JsonLd } from "@cloud/components/json-ld";
 import { currentUser } from "@cloud/lib/auth";
+import {
+  SITE_NAME,
+  SITE_URL,
+  cloudOrganizationSchema,
+  cloudWebsiteSchema,
+  pageMetadata,
+} from "@cloud/lib/seo";
+
+const homeTitle = `${SITE_NAME} — домены и VPS-серверы для ваших проектов`;
+const homeDescription =
+  "Виртуальные серверы VPS на Linux с NVMe-дисками и регистрация доменов в одном личном кабинете Kernell Cloud. Быстрый старт от идеи до продакшна.";
+
+export const metadata: Metadata = pageMetadata({
+  title: homeTitle,
+  description: homeDescription,
+  path: "/",
+  absoluteTitle: true,
+});
 
 export default async function Home() {
   const user = await currentUser();
+  const structuredData = {
+    "@context": "https://schema.org",
+    "@graph": [
+      cloudOrganizationSchema(),
+      cloudWebsiteSchema(),
+      {
+        "@type": "WebPage",
+        "@id": `${SITE_URL}/#webpage`,
+        url: SITE_URL,
+        name: homeTitle,
+        description: homeDescription,
+        inLanguage: "ru-RU",
+        isPartOf: { "@id": `${SITE_URL}/#website` },
+        about: { "@id": `${SITE_URL}/#service` },
+      },
+      {
+        "@type": "Service",
+        "@id": `${SITE_URL}/#service`,
+        name: "Kernell Cloud — домены и VPS-серверы",
+        serviceType: "Облачный хостинг, виртуальные серверы VPS и регистрация доменов",
+        provider: { "@id": "https://kernell.ru/#organization" },
+        areaServed: "RU",
+        url: SITE_URL,
+      },
+    ],
+  };
+
   return (
     <>
+      <JsonLd data={structuredData} />
       <Header signedIn={Boolean(user)} />
       <main id="main" className="cloud-home">
         <section className="hero wrap">
@@ -124,12 +172,12 @@ export default async function Home() {
             <DomainSearch compact />
           </div>
         </section>
-        <section className="section plans-section">
+        <section className="section plans-section" aria-labelledby="cloud-plans-title">
           <div className="wrap">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">вычислительная мощность</p>
-                <h2>
+                <h2 id="cloud-plans-title">
                   Ресурсы под
                   <br />
                   ваш <em>масштаб.</em>
@@ -146,11 +194,11 @@ export default async function Home() {
             </p>
           </div>
         </section>
-        <section className="section wrap">
+        <section className="section wrap" aria-labelledby="cloud-workspace-title">
           <div className="workspace-grid">
             <div>
               <p className="eyebrow">всё под рукой</p>
-              <h2>
+              <h2 id="cloud-workspace-title">
                 Меньше вкладок.
                 <br />
                 <em>Больше дела.</em>
@@ -199,10 +247,10 @@ export default async function Home() {
             </div>
           </div>
         </section>
-        <section className="cloud-invitation">
+        <section className="cloud-invitation" aria-labelledby="cloud-cta-title">
           <div className="wrap">
             <p className="eyebrow">следующий шаг — ваш</p>
-            <h2>
+            <h2 id="cloud-cta-title">
               Идеям нужно место.
               <br />
               Давайте его <em>найдём.</em>

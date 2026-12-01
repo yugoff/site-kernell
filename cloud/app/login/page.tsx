@@ -2,8 +2,13 @@ import { redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { currentUser } from "@cloud/lib/auth";
 import { authDestination } from "@cloud/lib/navigation";
+import { NOINDEX_ROBOTS } from "@cloud/lib/seo";
 import { AuthForm } from "@cloud/components/auth-form";
-export const metadata: Metadata = { title: "Вход в кабинет" };
+export const metadata: Metadata = {
+  title: "Вход в кабинет",
+  description: "Вход в личный кабинет Kernell Cloud для управления серверами и доменами.",
+  robots: NOINDEX_ROBOTS,
+};
 export default async function Login({
   searchParams,
 }: {

@@ -1,17 +1,52 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import { DEFAULT_OG_IMAGE, INDEX_ROBOTS, SITE_NAME, SITE_URL } from "@cloud/lib/seo";
 import "./fonts.css";
 import "./globals.css";
 import "./chrome.css";
 
+const defaultTitle = `${SITE_NAME} — домены и VPS-серверы для ваших проектов`;
+const defaultDescription =
+  "Виртуальные серверы VPS на Linux с NVMe-дисками и регистрация доменов в одном личном кабинете Kernell Cloud.";
+
+const googleVerification = process.env.GOOGLE_SITE_VERIFICATION?.trim();
+const yandexVerification = process.env.YANDEX_VERIFICATION?.trim();
+
+export const viewport: Viewport = {
+  themeColor: "#f7f3ee",
+};
+
 export const metadata: Metadata = {
-  metadataBase: new URL("https://cloud.kernell.ru"),
+  metadataBase: new URL(SITE_URL),
+  applicationName: SITE_NAME,
   title: {
-    default: "Kernell Cloud — домены и серверы для ваших проектов",
-    template: "%s — Kernell Cloud",
+    default: defaultTitle,
+    template: `%s — ${SITE_NAME}`,
   },
-  description:
-    "Домены и виртуальные серверы в одном личном кабинете Kernell Cloud.",
-  robots: { index: false, follow: false },
+  description: defaultDescription,
+  robots: INDEX_ROBOTS,
+  openGraph: {
+    type: "website",
+    locale: "ru_RU",
+    siteName: SITE_NAME,
+    title: defaultTitle,
+    description: defaultDescription,
+    url: "/",
+    images: [DEFAULT_OG_IMAGE],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: defaultTitle,
+    description: defaultDescription,
+    images: [DEFAULT_OG_IMAGE.url],
+  },
+  ...(googleVerification || yandexVerification
+    ? {
+        verification: {
+          ...(googleVerification ? { google: googleVerification } : {}),
+          ...(yandexVerification ? { yandex: yandexVerification } : {}),
+        },
+      }
+    : {}),
 };
 
 export default function Layout({ children }: { children: React.ReactNode }) {
