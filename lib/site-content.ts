@@ -106,19 +106,17 @@ export const steps = [
   },
 ];
 
-export const cloudFeatures = [
-  {
-    title: "Домены",
-    text: "Подбор свободного имени, регистрация в популярных зонах и управление DNS.",
-  },
-  {
-    title: "VPS-серверы",
-    text: "Виртуальные серверы на Linux с NVMe-дисками и доступом по SSH.",
-  },
-  {
-    title: "Единый кабинет",
-    text: "Серверы, домены и управление проектами в одном пространстве — есть демокабинет.",
-  },
-];
+export const cloudSummary = ["домены", "VPS на Linux", "единый кабинет"];
+
+export const cloudPreview = {
+  modules: [
+    { label: "серверы", title: "VPS", meta: "Linux · NVMe · SSH" },
+    { label: "адреса", title: "Домены", meta: ".ru · .рф · .com · DNS" },
+  ],
+  items: [
+    { name: "production-01", meta: "2 vCPU · 4 ГБ · 50 ГБ NVMe" },
+    { name: "your-project.ru", meta: "домен и DNS-записи" },
+  ],
+};
 
 export const pad = (n: number) => String(n).padStart(2, "0");

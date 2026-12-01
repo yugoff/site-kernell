@@ -3,7 +3,7 @@
 import { useRef } from "react";
 import { gsap, useGSAP, MQ } from "./gsap";
 import { CLOUD_DOMAIN, CLOUD_URL } from "@/lib/contact";
-import { cloudFeatures, pad } from "@/lib/site-content";
+import { cloudPreview, cloudSummary } from "@/lib/site-content";
 
 function ExternalArrow() {
   return (
@@ -23,35 +23,25 @@ export function Cloud() {
 
       mm.add(MQ.motion, () => {
         const el = root.current!;
+        gsap.from(el.querySelectorAll(".k3-cloud-copy > *"), {
+          autoAlpha: 0,
+          y: 24,
+          duration: 0.65,
+          stagger: 0.08,
+          ease: "power3.out",
+          scrollTrigger: { trigger: el, start: "top 80%", once: true },
+        });
+      });
+
+      mm.add(MQ.desktop, () => {
+        const el = root.current!;
         gsap
           .timeline({ scrollTrigger: { trigger: el, start: "top 80%", once: true } })
-          .from(el.querySelectorAll(".k3-cloud-copy > *"), {
-            autoAlpha: 0,
-            y: 24,
-            duration: 0.65,
-            stagger: 0.08,
-            ease: "power3.out",
-          })
+          .from(el.querySelector(".k3-cloud-card"), { autoAlpha: 0, y: 28, duration: 0.7, ease: "power3.out" }, 0.12)
           .from(
-            el.querySelector(".k3-cloud-card"),
-            {
-              autoAlpha: 0,
-              y: 28,
-              duration: 0.7,
-              ease: "power3.out",
-            },
-            0.15,
-          )
-          .from(
-            el.querySelectorAll(".k3-cloud-list li"),
-            {
-              autoAlpha: 0,
-              y: 16,
-              duration: 0.5,
-              stagger: 0.08,
-              ease: "power2.out",
-            },
-            0.3,
+            el.querySelectorAll(".k3-cloud-tile, .k3-cloud-row"),
+            { autoAlpha: 0, y: 14, duration: 0.45, stagger: 0.07, ease: "power2.out" },
+            0.28,
           );
       });
     },
@@ -62,46 +52,62 @@ export function Cloud() {
     <section className="k3-cloud k3-section" id="cloud" ref={root} aria-labelledby="cloud-title">
       <div className="wrap k3-cloud-grid">
         <div className="k3-cloud-copy">
-          <p className="k3-label">облако · {CLOUD_DOMAIN}</p>
+          <p className="k3-label">облако</p>
           <h2 className="k3-h2" id="cloud-title">
             Домены и VPS. <em>В одном кабинете.</em>
           </h2>
           <p className="k3-cloud-lead">
-            Помимо заказной AI-разработки мы развиваем собственную облачную платформу — чтобы запускать сайты, ботов и сервисы без лишних вкладок.
+            Помимо AI-решений под ключ мы развиваем облачную платформу — для быстрого запуска сайтов, ботов и сервисов без лишних вкладок.
+          </p>
+          <p className="k3-cloud-tags">
+            <span className="k3-cloud-tags-label">внутри:</span>
+            {cloudSummary.map((name) => (
+              <span key={name} className="k3-cloud-tag">
+                {name}
+              </span>
+            ))}
           </p>
           <div className="k3-cloud-actions">
             <a className="k3-btn" href={CLOUD_URL} target="_blank" rel="noopener noreferrer">
-              перейти в {CLOUD_DOMAIN}
+              открыть {CLOUD_DOMAIN}
               <ExternalArrow />
             </a>
           </div>
         </div>
 
-        <div className="k3-cloud-card">
+        <div className="k3-cloud-card" aria-hidden="true">
           <div className="k3-cloud-head">
             <span className="k3-cloud-brand">
               kernell<sup>TM</sup>
               <span>cloud</span>
             </span>
-            <a className="k3-cloud-host" href={CLOUD_URL} target="_blank" rel="noopener noreferrer">
-              <i aria-hidden="true" />
-              {CLOUD_DOMAIN}
-            </a>
+            <span className="k3-cloud-status">
+              <i />
+              кабинет
+            </span>
           </div>
-          <ol className="k3-cloud-list">
-            {cloudFeatures.map((item, i) => (
-              <li key={item.title}>
-                <span className="n">{pad(i + 1)}</span>
-                <div>
-                  <h3>{item.title}</h3>
-                  <p>{item.text}</p>
-                </div>
-              </li>
+
+          <div className="k3-cloud-modules">
+            {cloudPreview.modules.map((mod) => (
+              <div className="k3-cloud-tile" key={mod.title}>
+                <span className="k3-cloud-tile-label">{mod.label}</span>
+                <strong>{mod.title}</strong>
+                <span>{mod.meta}</span>
+              </div>
             ))}
-          </ol>
+          </div>
+
+          <div className="k3-cloud-rows">
+            {cloudPreview.items.map((item) => (
+              <div className="k3-cloud-row" key={item.name}>
+                <i />
+                <b>{item.name}</b>
+                <span>{item.meta}</span>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </section>
   );
 }
-

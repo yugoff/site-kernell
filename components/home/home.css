@@ -639,12 +639,17 @@ body:has(.k3) { background: #f7f3ee; }
 .k3-cloud .k3-h2 { font-size: clamp(34px, 4.2vw, 64px); }
 .k3-cloud .k3-h2 em { display: block; }
 .k3-cloud-lead { margin: 22px 0 0; max-width: 44ch; font-size: clamp(17px, 1.4vw, 20px); line-height: 1.5; color: var(--muted); text-wrap: pretty; }
+.k3-cloud-tags { display: none; flex-wrap: wrap; align-items: baseline; gap: 6px 0; margin: 18px 0 0; font-family: var(--mono); font-size: 14px; }
+.k3-cloud-tags-label { color: var(--muted); margin-right: 10px; }
+.k3-cloud-tag:not(:last-child)::after { content: "·"; margin: 0 10px; color: var(--accent); }
 .k3-cloud-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
 .k3-cloud .k3-btn:hover svg { transform: translate(2px, -2px); }
 
 .k3-cloud-card {
   --accent: var(--accent-on-ink);
-  padding: clamp(20px, 2.5vw, 28px);
+  display: grid;
+  gap: 14px;
+  padding: clamp(20px, 2.5vw, 26px);
   border-radius: 20px;
   background: var(--ink);
   color: var(--on-ink);
@@ -653,47 +658,57 @@ body:has(.k3) { background: #f7f3ee; }
 }
 .k3-cloud-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 16px;
+  padding-bottom: 14px;
   border-bottom: 1px solid var(--ink-3);
 }
 .k3-cloud-brand { font-family: var(--mono); font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
 .k3-cloud-brand sup { font-size: 9px; font-weight: 500; color: var(--on-ink-muted); margin-left: 2px; }
 .k3-cloud-brand span { color: var(--accent-on-ink); margin-left: 6px; font-weight: 600; }
-.k3-cloud-host {
+.k3-cloud-status {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: var(--ink-2);
-  border: 1px solid var(--ink-3);
   font-family: var(--mono);
   font-size: 12px;
-  color: var(--on-ink);
-  text-decoration: none;
-  transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out);
+  color: var(--on-ink-muted);
 }
-.k3-cloud-host i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-on-ink); }
-.k3-cloud-host:hover, .k3-cloud-host:focus-visible { border-color: var(--accent-on-ink); background: var(--ink-3); }
-.k3-cloud-list { list-style: none; margin: 8px 0 0; padding: 0; }
-.k3-cloud-list li {
+.k3-cloud-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-on-ink); }
+.k3-cloud-modules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.k3-cloud-tile {
   display: grid;
-  grid-template-columns: 2.2em minmax(0, 1fr);
-  gap: 12px;
-  padding: 15px 0;
-  border-bottom: 1px solid var(--ink-3);
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--ink-2);
+  border: 1px solid var(--ink-3);
 }
-.k3-cloud-list li:last-child { border-bottom: none; padding-bottom: 4px; }
-.k3-cloud-list .n { font-family: var(--mono); font-size: 13px; color: var(--accent-on-ink); padding-top: 3px; }
-.k3-cloud-list h3 { margin: 0 0 4px; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; color: var(--on-ink); }
-.k3-cloud-list p { margin: 0; font-size: 14.5px; line-height: 1.45; color: var(--on-ink-muted); }
+.k3-cloud-tile-label { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent-on-ink); }
+.k3-cloud-tile strong { font-size: 20px; font-weight: 750; letter-spacing: -0.02em; color: var(--on-ink); }
+.k3-cloud-tile span:last-child { font-family: var(--mono); font-size: 12px; color: var(--on-ink-muted); }
+.k3-cloud-rows { display: grid; gap: 8px; }
+.k3-cloud-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 11px 14px;
+  border-radius: var(--radius-sm);
+  background: rgb(255 255 255 / 0.03);
+  border: 1px solid var(--ink-3);
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.k3-cloud-row i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-on-ink); flex: 0 0 auto; }
+.k3-cloud-row b { color: var(--on-ink); font-weight: 600; }
+.k3-cloud-row span { margin-left: auto; color: var(--on-ink-muted); }
 
 @media (max-width: 899px) {
   .k3-cloud-grid { grid-template-columns: minmax(0, 1fr); }
+  .k3-cloud-tags { display: flex; }
+  .k3-cloud-card { display: none; }
 }
 
 /* ===== Финал на бордо ===== */
