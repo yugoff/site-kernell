@@ -10,7 +10,7 @@ const availabilityLabels: Record<DomainAvailability, string> = {
   available: "Свободен",
   taken: "Занят",
   unavailable: "Не удалось проверить",
-  unsupported: "Зона не поддерживается Timeweb",
+  unsupported: "Доменная зона не поддерживается",
 };
 
 export type PublicVpsPlan = {

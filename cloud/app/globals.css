@@ -3053,14 +3053,15 @@ td {
 .infra-info-box {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 10px;
+  margin: -4px 0 24px;
+  padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--rule);
   background: rgba(255, 255, 255, 0.55);
+  color: var(--muted);
   font-size: 0.875rem;
-  line-height: 1.45;
-  opacity: 0.88;
+  line-height: 1.5;
 }
 
 .infra-info-box > svg {
@@ -3071,30 +3072,31 @@ td {
 
 .infra-preset-box {
   display: grid;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 10px;
+  margin: -4px 0 22px;
+  padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--rule);
   background: #f8f3ed;
   font-size: 0.84rem;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .infra-preset-desc {
   margin: 0;
-  opacity: 0.86;
+  color: var(--muted);
 }
 
 .infra-spec-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .infra-spec-chip {
   display: inline-flex;
   align-items: center;
-  padding: 3px 8px;
+  padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--rule);
   background: #fff;

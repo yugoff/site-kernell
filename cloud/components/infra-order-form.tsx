@@ -201,6 +201,9 @@ export function InfraOrderForm({
   const [kind, setKind] = useState<InfraCategoryChoice>("database");
   const [name, setName] = useState("app-infra-1");
   const [catalog, setCatalog] = useState<Record<string, unknown> | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(
+    () => Boolean(API_CATEGORY_MAP["database"]),
+  );
   const [presetId, setPresetId] = useState<number>(0);
 
   const [dbType, setDbType] = useState("postgres16");
@@ -228,8 +231,12 @@ export function InfraOrderForm({
     setError("");
     setCatalog(null);
     setRequestKey(clientUuid());
-    if (!apiCat) return;
+    if (!apiCat) {
+      setCatalogLoading(false);
+      return;
+    }
     let active = true;
+    setCatalogLoading(true);
     void api(`/api/catalog?category=${apiCat}`)
       .then((data) => {
         if (!active || !data) return;
@@ -266,7 +273,14 @@ export function InfraOrderForm({
           if (drivers[0]) setNetworkDriver(drivers[0]);
         }
       })
-      .catch(() => null);
+      .catch((err) => {
+        if (active) {
+          setError((err as Error).message || "Не удалось загрузить тарифы.");
+        }
+      })
+      .finally(() => {
+        if (active) setCatalogLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -350,12 +364,19 @@ export function InfraOrderForm({
     }
   }
 
+  function handleKindChange(nextKind: InfraCategoryChoice) {
+    setKind(nextKind);
+    setCatalog(null);
+    setError("");
+    setCatalogLoading(Boolean(API_CATEGORY_MAP[nextKind]));
+  }
+
   return (
     <form className="purchase-form" onSubmit={submit}>
       <SelectField
         label="Тип сервиса"
         value={kind}
-        onChange={(next) => setKind(next as InfraCategoryChoice)}
+        onChange={(next) => handleKindChange(next as InfraCategoryChoice)}
         options={OPTIONS.map((opt) => ({
           value: opt.id,
           label: opt.label.replace(" (бесплатно)", ""),
@@ -620,7 +641,13 @@ export function InfraOrderForm({
             Тариф
             <input
               readOnly
-              value="Синхронизируйте каталог с Timeweb (нужен TIMEWEB_TOKEN)"
+              value={
+                catalogLoading
+                  ? "Загружаем доступные тарифы…"
+                  : error
+                    ? "Не удалось загрузить тарифы. Попробуйте обновить страницу."
+                    : "Для выбранной конфигурации пока нет доступных тарифов."
+              }
             />
           </label>
         ))}
