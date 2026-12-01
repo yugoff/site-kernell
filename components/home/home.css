@@ -830,6 +830,14 @@ body:has(.k3) { background: #f7f3ee; }
 .k3 .copy:hover { background: var(--ink-3); }
 .k3 .copy[data-state="copied"] { background: var(--accent-on-ink); color: var(--ink); }
 
+/* ===== 404 ===== */
+.k3-not-found {
+  min-height: 100svh;
+  display: grid;
+  align-items: center;
+  padding-block: 64px;
+}
+
 /* ===== Меньше движения ===== */
 @media (prefers-reduced-motion: reduce) {
   .k3 *, .k3 *::before, .k3 *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }

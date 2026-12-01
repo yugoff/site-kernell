@@ -104,7 +104,7 @@ export function Outro() {
             </pre>
           </div>
         </div>
-        <div className="k3-colophon">
+        <footer className="k3-colophon">
           <span>© {new Date().getFullYear()} Kernell. Все права защищены.</span>
           <span>Москва — Екатеринбург · работаем удалённо по всей России</span>
           <div className="k3-legal">
@@ -115,7 +115,7 @@ export function Outro() {
               облако · {CLOUD_DOMAIN} ↗
             </a>
           </div>
-        </div>
+        </footer>
       </div>
     </section>
   );

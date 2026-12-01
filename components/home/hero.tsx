@@ -124,14 +124,14 @@ export function Hero() {
   );
 
   return (
-    <section className="k3-hero" id="top" ref={root}>
+    <section className="k3-hero" id="top" ref={root} aria-labelledby="hero-title">
       <div className="wrap">
         <div>
           <p className="k3-eyebrow" data-intro>
             <i aria-hidden="true" />
             kernell · AI и ML для задач бизнеса
           </p>
-          <h1 className="k3-h1" aria-label="ИИ, который окупается.">
+          <h1 className="k3-h1" id="hero-title" aria-label="ИИ, который окупается.">
             <span className="k3-h1-line" data-intro aria-hidden="true">
               ИИ, который
             </span>
