@@ -154,6 +154,17 @@ export type Service = {
   twResourceId?: string | null;
   hasCredentials?: boolean;
   metadata?: Record<string, unknown> | null;
+  subscriptionStatus?: string | null;
+  graceUntil?: string | null;
+  renewalPriceRub?: number | null;
+  pendingPriceRub?: number | null;
+};
+export type PendingOrderPayment = {
+  id: string;
+  status: string;
+  amountRub: number;
+  walletReservedRub: number;
+  confirmationUrl: string | null;
 };
 export type Order = {
   id: string;
@@ -162,6 +173,7 @@ export type Order = {
   created: string;
   status: string;
   kind?: string | null;
+  pendingPayment?: PendingOrderPayment | null;
 };
 export type LedgerEntry = {
   id: string;
@@ -176,6 +188,11 @@ export type PaymentSummary = {
   provider: string;
   externalId: string | null;
   amountRub: number;
+  purpose?: string;
+  orderId?: string | null;
+  walletReservedRub?: number;
+  refundedRub?: number;
+  refundStatus?: string | null;
   status: string;
   receiptUrl: string | null;
   createdAt: string;
@@ -193,4 +210,8 @@ export type Account = {
   payments?: PaymentSummary[];
   yookassaEnabled?: boolean;
   timewebEnabled?: boolean;
+  salesAllowed?: boolean;
+  newPurchasesAllowed?: boolean;
+  firstReleaseOnly?: boolean;
+  pilotAllowed?: boolean;
 };

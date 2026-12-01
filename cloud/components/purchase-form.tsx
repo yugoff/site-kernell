@@ -76,6 +76,7 @@ function sortOsList(items: LiveOs[]): LiveOs[] {
 export function PurchaseForm({
   kind,
   selection,
+  initialLocation,
   persons = [],
   sshKeys = [],
   demo = false,
@@ -84,6 +85,7 @@ export function PurchaseForm({
 }: {
   kind: "vps" | "domain";
   selection: string;
+  initialLocation?: string;
   persons?: DomainPersonSummary[];
   sshKeys?: SshKeySummary[];
   demo?: boolean;
@@ -96,7 +98,11 @@ export function PurchaseForm({
   const [liveLocations, setLiveLocations] = useState<string[]>([]);
   const [liveZones, setLiveZones] = useState<LiveZone[]>([]);
 
-  const [locationCode, setLocationCode] = useState<string>(fallbackLocations[0]);
+  const [locationCode, setLocationCode] = useState<string>(
+    initialLocation && fallbackLocations.includes(initialLocation)
+      ? initialLocation
+      : fallbackLocations[0],
+  );
   const [planId, setPlanId] = useState(
     fallbackPlans.find((plan) => plan.id === selection)?.id || "project",
   );
@@ -142,14 +148,35 @@ export function PurchaseForm({
             : [];
           setLivePresets(presets);
           setLiveOs(osList);
+          let resolvedLocation = "";
           if (locs.length) {
             setLiveLocations(locs);
-            setLocationCode(locs[0]);
+            const normalizedLoc = initialLocation
+              ? locs.find(
+                  (loc) =>
+                    loc === initialLocation ||
+                    (LOCATION_LABELS[loc] || loc) === initialLocation,
+                )
+              : undefined;
+            resolvedLocation = normalizedLoc || locs[0];
+            setLocationCode(resolvedLocation);
           }
-          const matchingPresets = locs.length
-            ? presets.filter((p) => p.location === locs[0])
+          const matchingPresets = resolvedLocation
+            ? presets.filter((p) => p.location === resolvedLocation)
             : presets;
-          const initialPreset = matchingPresets[0] ?? presets[0];
+          const fallbackTarget = fallbackPlans.find((p) => p.id === selection);
+          const initialPreset =
+            matchingPresets.find(
+              (p) =>
+                p.slug === selection ||
+                String(p.id) === selection ||
+                (fallbackTarget &&
+                  p.cpu === fallbackTarget.cpu &&
+                  p.ram === fallbackTarget.ram * 1024 &&
+                  p.disk >= fallbackTarget.disk * 1024),
+            ) ??
+            matchingPresets[0] ??
+            presets[0];
           if (initialPreset) setSelectedPresetId(initialPreset.id);
           if (osList[0]) setSelectedOsId(osList[0].id);
         } else if (kind === "domain" && Array.isArray(data.zones)) {
@@ -162,7 +189,7 @@ export function PurchaseForm({
     return () => {
       active = false;
     };
-  }, [kind]);
+  }, [kind, initialLocation, selection]);
 
   const useLiveVps = kind === "vps" && liveSource !== "fallback" && livePresets.length > 0;
 
@@ -248,6 +275,9 @@ export function PurchaseForm({
         kind,
         name,
         requestKey,
+        ...(typeof price === "number" && price > 0
+          ? { expectedRetailPrice: Math.round(price) }
+          : {}),
         ...(kind === "vps"
           ? useLiveVps
             ? {

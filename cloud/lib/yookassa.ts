@@ -22,6 +22,7 @@ export type YooKassaPaymentObject = {
   paid: boolean;
   amount: { value: string; currency: string };
   income_amount?: { value: string; currency: string };
+  refunded_amount?: { value: string; currency: string };
   confirmation?: {
     type: string;
     confirmation_url?: string;
@@ -29,6 +30,16 @@ export type YooKassaPaymentObject = {
   };
   receipt_registration?: string;
   metadata?: Record<string, string>;
+  cancellation_details?: { party?: string; reason?: string };
+  created_at: string;
+};
+
+export type YooKassaRefundObject = {
+  id: string;
+  payment_id: string;
+  status: "pending" | "succeeded" | "canceled";
+  amount: { value: string; currency: string };
+  description?: string;
   cancellation_details?: { party?: string; reason?: string };
   created_at: string;
 };
@@ -247,6 +258,41 @@ export async function getYooKassaPayment(
 ): Promise<YooKassaPaymentObject> {
   return yookassaRequest<YooKassaPaymentObject>(
     `/payments/${encodeURIComponent(externalPaymentId)}`,
+    { method: "GET" },
+  );
+}
+
+/**
+ * Issues an idempotent full or partial refund for a YooKassa payment.
+ */
+export async function createYooKassaRefund(input: {
+  externalPaymentId: string;
+  amountKopecks: number;
+  description?: string;
+  idempotenceKey: string;
+}): Promise<YooKassaRefundObject> {
+  const value = (input.amountKopecks / 100).toFixed(2);
+  return yookassaRequest<YooKassaRefundObject>("/refunds", {
+    method: "POST",
+    idempotenceKey: input.idempotenceKey,
+    body: {
+      payment_id: input.externalPaymentId,
+      amount: { value, currency: "RUB" },
+      ...(input.description
+        ? { description: input.description.slice(0, 128) }
+        : {}),
+    },
+  });
+}
+
+/**
+ * Fetches authoritative refund status directly from YooKassa API.
+ */
+export async function getYooKassaRefund(
+  externalRefundId: string,
+): Promise<YooKassaRefundObject> {
+  return yookassaRequest<YooKassaRefundObject>(
+    `/refunds/${encodeURIComponent(externalRefundId)}`,
     { method: "GET" },
   );
 }

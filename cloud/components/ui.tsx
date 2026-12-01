@@ -10,7 +10,16 @@ import {
 } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
-import { Check, ChevronDown, Menu, Search, X, LoaderCircle } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  Menu,
+  Search,
+  ShoppingCart,
+  X,
+  LoaderCircle,
+} from "lucide-react";
+import { money } from "@cloud/lib/catalog";
 
 export function Logo({ light = false }: { light?: boolean }) {
   return (
@@ -24,12 +33,78 @@ export function Logo({ light = false }: { light?: boolean }) {
     </Link>
   );
 }
+export function FloatingCart({
+  count,
+  totalRub = 0,
+  href = "/dashboard/orders",
+}: {
+  count: number;
+  totalRub?: number;
+  href?: string;
+}) {
+  if (count <= 0) return null;
+  return (
+    <Link
+      href={href}
+      className="floating-cart"
+      aria-label={`Перейти в корзину заказов: ${count} на сумму ${money(totalRub)}`}
+    >
+      <span className="floating-cart-icon" aria-hidden="true">
+        <ShoppingCart size={18} />
+      </span>
+      <span className="floating-cart-text">
+        <strong>Корзина</strong>
+        {totalRub > 0 && <small className="mono">{money(totalRub)}</small>}
+      </span>
+      <span className="floating-cart-badge mono">{count}</span>
+    </Link>
+  );
+}
+
 export function Header({ signedIn = false }: { signedIn?: boolean }) {
   const [open, setOpen] = useState(false);
+  const [cart, setCart] = useState<{ count: number; totalRub: number }>({
+    count: 0,
+    totalRub: 0,
+  });
   const pathname = usePathname();
   useEffect(() => setOpen(false), [pathname]);
+  useEffect(() => {
+    if (!signedIn) {
+      setCart({ count: 0, totalRub: 0 });
+      return;
+    }
+    let active = true;
+    void api("/api/account")
+      .then((data) => {
+        if (!active || !Array.isArray(data?.orders)) return;
+        const unpaid = (
+          data.orders as Array<{
+            status: string;
+            amount: number;
+            pendingPayment?: unknown;
+          }>
+        ).filter(
+          (order) => order.status === "draft" || Boolean(order.pendingPayment),
+        );
+        setCart({
+          count: unpaid.length,
+          totalRub: unpaid.reduce(
+            (sum, order) => sum + (Number(order.amount) || 0),
+            0,
+          ),
+        });
+      })
+      .catch(() => {
+        // Ignore transient network errors when resolving header cart badge.
+      });
+    return () => {
+      active = false;
+    };
+  }, [signedIn, pathname]);
   return (
-    <header className="site-header">
+    <>
+      <header className="site-header">
       <div className="wrap header-inner">
         <Logo />
         <nav
@@ -72,6 +147,10 @@ export function Header({ signedIn = false }: { signedIn?: boolean }) {
         </button>
       </div>
     </header>
+    {signedIn && !open && (
+      <FloatingCart count={cart.count} totalRub={cart.totalRub} />
+    )}
+    </>
   );
 }
 export function Footer() {

@@ -1,5 +1,10 @@
 CLOUD_SALES_ENABLED=false
+CLOUD_NEW_PURCHASES_ENABLED=true
+CLOUD_FIRST_RELEASE_ONLY=true
 CLOUD_DEMO_ENABLED=true
+# Optional closed-pilot controls (comma-separated emails and wholesale spend cap in RUB)
+# CLOUD_PILOT_ALLOWED_EMAILS=pilot1@example.com,pilot2@example.com
+# CLOUD_PILOT_SPEND_CAP_RUB=2000
 # Set to the local listening origin when testing email links or through a tunnel.
 # CLOUD_ORIGIN=http://127.0.0.1:3001
 # With Cloudflare Secrets in production. Leave blank for local tests of the public pages.
@@ -7,7 +12,14 @@ CLOUD_DEMO_ENABLED=true
 # CLOUD_INTERNAL_SECRET=
 # TIMEWEB_TOKEN=
 # TIMEWEB_WEBHOOK_SECRET=
+# MAILER_FROM=notifications@cloud.kernell.ru
+# MAILER_REPLY_TO=info@kernell.ru
+# Option A: HTTP webhook relay (or local test mock)
 # MAILER_WEBHOOK_URL=
 # MAILER_WEBHOOK_TOKEN=
+# Option B: Yandex Cloud Postbox v2 (AWS SigV4)
+# POSTBOX_ACCESS_KEY_ID=
+# POSTBOX_SECRET_ACCESS_KEY=
+# POSTBOX_ENDPOINT=https://postbox.cloud.yandex.net/v2/email/outbound-emails
 # YOOKASSA_SHOP_ID=
 # YOOKASSA_SECRET_KEY=

@@ -13,6 +13,7 @@
   "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
     "CLOUD_SALES_ENABLED": "false",
+    "CLOUD_FIRST_RELEASE_ONLY": "true",
     "YOOKASSA_VERIFY_WEBHOOK_IP": "true"
   },
   "d1_databases": [

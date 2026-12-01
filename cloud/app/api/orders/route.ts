@@ -10,6 +10,13 @@ import {
 import type { ServiceKind } from "@cloud/lib/catalog";
 import { activityStatement, batch, db } from "@cloud/lib/database";
 import {
+  assertPilotSpendAvailable,
+  assertPilotUserAccess,
+  isOrderKindEnabledForRelease,
+  newPurchasesEnabled,
+  salesEnabled,
+} from "@cloud/lib/sales";
+import {
   resolveDomainOrderSpec,
   resolveInfraOrderSpec,
   resolveVpsOrderSpec,
@@ -38,6 +45,22 @@ export async function POST(request: Request) {
       throw new ApiError(400, "Обновите форму заказа.");
 
     let spec;
+    if (
+      typeof body.kind === "string" &&
+      !isOrderKindEnabledForRelease(body.kind)
+    ) {
+      throw new ApiError(403, "В первом релизе доступны только VPS и домены.");
+    }
+
+    if (!user.demo && salesEnabled()) {
+      assertPilotUserAccess(user.email);
+      const isRenewalOrder =
+        body.kind === "domain" && body.action === "prolong";
+      if (!isRenewalOrder && !newPurchasesEnabled()) {
+        throw new ApiError(503, "Новые покупки временно приостановлены.");
+      }
+    }
+
     if (body.kind === "vps") {
       spec = await resolveVpsOrderSpec(user.id, body);
     } else if (body.kind === "domain") {
@@ -53,6 +76,10 @@ export async function POST(request: Request) {
       );
     } else {
       throw new ApiError(400, "Выберите услугу.");
+    }
+
+    if (!user.demo && salesEnabled()) {
+      await assertPilotSpendAvailable(spec.costAmount);
     }
 
     const nowIso = new Date().toISOString();
@@ -99,6 +126,18 @@ export async function DELETE(request: Request) {
     await rateLimit(`orders-delete:${user.id}`, 30);
     const id = new URL(request.url).searchParams.get("id")?.trim() || "";
     if (!id || id.length > 80) throw new ApiError(400, "Укажите заказ.");
+
+    const pendingPayment = await db()
+      .prepare(
+        "SELECT id FROM payments WHERE order_id=? AND user_id=? AND status IN ('pending','waiting_for_capture') LIMIT 1",
+      )
+      .get(id, user.id);
+    if (pendingPayment) {
+      throw new ApiError(
+        409,
+        "Сначала отмените ожидающий платёж по этому заказу.",
+      );
+    }
 
     const [deleted, , existing] = await batch(
       db().prepare("DELETE FROM orders WHERE id=? AND user_id=? AND status IN ('draft','demo','failed')")

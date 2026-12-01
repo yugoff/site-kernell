@@ -28,10 +28,12 @@ export function PlanCards({
   onSelect,
   mobileCarousel = false,
   customPlans,
+  selectedLocation,
 }: {
   onSelect?: (id: string) => void;
   mobileCarousel?: boolean;
   customPlans?: PublicVpsPlan[];
+  selectedLocation?: string;
 }) {
   const displayPlans: PublicVpsPlan[] = customPlans?.length
     ? customPlans
@@ -97,7 +99,11 @@ export function PlanCards({
             ) : (
               <Link
                 className={`button ${plan.popular ? "button-accent" : "button-outline"}`}
-                href={`/register?plan=${plan.id}`}
+                href={`/register?plan=${plan.id}${
+                  selectedLocation
+                    ? `&location=${encodeURIComponent(selectedLocation)}`
+                    : ""
+                }`}
               >
                 выбрать сервер
               </Link>
@@ -154,7 +160,14 @@ export function VpsCatalog({
           <SlidersHorizontal size={15} /> Фиксированные конфигурации
         </span>
       </div>
-      <PlanCards mobileCarousel onSelect={onSelect} customPlans={featuredPlans} />
+      <PlanCards
+        mobileCarousel
+        onSelect={onSelect}
+        customPlans={featuredPlans}
+        selectedLocation={
+          locationOptions.find((item) => item.label === location)?.id
+        }
+      />
       <div className="catalog-bottom">
         <span>
           <Check size={16} /> Linux на выбор
@@ -217,7 +230,12 @@ export function DomainSearch({
         выбрать
       </button>
     ) : (
-      <Link className={className} href="/register?next=/dashboard/domains">
+      <Link
+        className={className}
+        href={`/register?next=${encodeURIComponent(
+          `/dashboard/domains?create=${name}`,
+        )}`}
+      >
         выбрать
       </Link>
     );

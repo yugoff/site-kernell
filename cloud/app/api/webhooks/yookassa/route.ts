@@ -1,6 +1,10 @@
 import { cloudSetting } from "@cloud/lib/settings";
 import { ApiError, apiError, jsonBody, rateLimit } from "@cloud/lib/auth";
-import { syncYooKassaPayment } from "@cloud/lib/billing";
+import { syncYooKassaPayment, syncYooKassaRefund } from "@cloud/lib/billing";
+import { retryAutoRenewalsForUser } from "@cloud/lib/billing-worker";
+import { db } from "@cloud/lib/database";
+import { processSingleProvisioningJob } from "@cloud/lib/provisioning";
+import { timewebToken } from "@cloud/lib/timeweb";
 import { isTrustedYooKassaIp, yookassaConfigured } from "@cloud/lib/yookassa";
 
 export const runtime = "nodejs";
@@ -35,7 +39,38 @@ export async function POST(request: Request) {
       event === "payment.canceled" ||
       event === "payment.waiting_for_capture"
     ) {
-      await syncYooKassaPayment(externalId);
+      const synced = await syncYooKassaPayment(externalId);
+      if (
+        synced.matched &&
+        synced.status === "succeeded" &&
+        synced.purpose === "order" &&
+        synced.orderId &&
+        timewebToken()
+      ) {
+        const jobId =
+          synced.jobId ??
+          ((
+            await db()
+              .prepare(
+                "SELECT id FROM provisioning_jobs WHERE order_id=? AND status='queued' ORDER BY created_at DESC LIMIT 1",
+              )
+              .get(synced.orderId)
+          )?.id as string | undefined) ??
+          null;
+        if (jobId) {
+          await processSingleProvisioningJob(jobId);
+        }
+      } else if (
+        synced.matched &&
+        synced.status === "succeeded" &&
+        synced.purpose !== "order" &&
+        synced.credited &&
+        synced.userId
+      ) {
+        await retryAutoRenewalsForUser(synced.userId).catch(() => null);
+      }
+    } else if (event === "refund.succeeded" || event === "refund.canceled") {
+      await syncYooKassaRefund(externalId);
     }
 
     return Response.json({ ok: true });
@@ -43,4 +78,3 @@ export async function POST(request: Request) {
     return apiError(error);
   }
 }
-

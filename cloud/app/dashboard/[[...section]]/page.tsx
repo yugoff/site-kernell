@@ -9,7 +9,7 @@ export default async function DashboardPage({
   searchParams,
 }: {
   params: Promise<{ section?: string[] }>;
-  searchParams: Promise<{ create?: string; payment?: string }>;
+  searchParams: Promise<{ create?: string; location?: string; payment?: string }>;
 }) {
   const user = await requireUser();
   const segments = (await params).section || [];
@@ -22,6 +22,7 @@ export default async function DashboardPage({
       initial={await accountFor(user)}
       section={section as Section}
       initialCreate={query.create}
+      initialLocation={query.location}
       initialPaymentId={query.payment}
     />
   );

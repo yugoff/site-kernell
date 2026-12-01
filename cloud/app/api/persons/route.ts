@@ -15,7 +15,7 @@ import {
   activityStatement,
   auditStatement,
 } from "@cloud/lib/database";
-import { salesEnabled } from "@cloud/lib/sales";
+import { assertPilotUserAccess, salesEnabled } from "@cloud/lib/sales";
 import {
   TimewebApiError,
   timewebToken,
@@ -221,6 +221,13 @@ export async function POST(request: Request) {
         "В демокабинете нельзя сохранять персональные данные администратора домена.",
       );
     }
+    if (!salesEnabled()) {
+      throw new ApiError(
+        503,
+        "Сохранение персональных данных отключено до запуска продаж.",
+      );
+    }
+    assertPilotUserAccess(user.email);
     await rateLimit(`persons:${user.id}`, 20);
     const body = await jsonBody(request);
     const { payload, label, summary } = validatePersonBody(body);
@@ -262,6 +269,13 @@ export async function PUT(request: Request) {
     if (user.demo) {
       throw new ApiError(400, "В демокабинете профили недоступны.");
     }
+    if (!salesEnabled()) {
+      throw new ApiError(
+        503,
+        "Сохранение персональных данных отключено до запуска продаж.",
+      );
+    }
+    assertPilotUserAccess(user.email);
     await rateLimit(`persons-upd:${user.id}`, 20);
     const body = await jsonBody(request);
     const id = typeof body.id === "string" ? body.id.trim() : "";

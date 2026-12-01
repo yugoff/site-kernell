@@ -32,6 +32,7 @@ import {
   type TimewebPersonInput,
   type TimewebServer,
 } from "./timeweb";
+import { createYooKassaRefund } from "./yookassa";
 
 const MAX_ATTEMPTS = 5;
 async function providerLease(key: string) {
@@ -231,42 +232,231 @@ export async function refundOrderIfNeeded(orderId: string, reason: string) {
 
   const nowIso = new Date().toISOString();
   const retailRub = order.retail_amount ?? order.amount;
-  const refundKopecks = Math.max(0, retailRub * 100);
-  await batch(
-    sql.prepare("UPDATE orders SET status='failed',updated_at=? WHERE id=? AND status IN ('paid','provisioning')")
-      .bind(nowIso, order.id),
-    activityStatement(
-      order.user_id,
-      `Заказ отклонён, средства (${retailRub} ₽) возвращены на баланс: ${order.title}`,
-      true,
-    ),
-    auditStatement(order.user_id, "order.refunded", "order", order.id, {
-      reason,
-      refundKopecks,
-    }, true),
-    sql
-      .prepare(
-        "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE changes()>0 AND ?>0 ON CONFLICT(user_id,idempotency_key) DO NOTHING",
-      )
-      .bind(
-        randomUUID(),
+  const retailKopecks = Math.max(0, retailRub * 100);
+
+  const orderPayment = (await sql
+    .prepare(
+      "SELECT id,external_id,amount_kopecks,wallet_reserved_kopecks,refunded_kopecks FROM payments WHERE order_id=? AND purpose='order' AND status='succeeded' ORDER BY created_at DESC LIMIT 1",
+    )
+    .get(order.id)) as
+    | {
+        id: string;
+        external_id: string | null;
+        amount_kopecks: number;
+        wallet_reserved_kopecks: number;
+        refunded_kopecks: number;
+      }
+    | undefined;
+
+  if (!orderPayment) {
+    await batch(
+      sql
+        .prepare(
+          "UPDATE orders SET status='failed',updated_at=? WHERE id=? AND status IN ('paid','provisioning')",
+        )
+        .bind(nowIso, order.id),
+      activityStatement(
         order.user_id,
-        "credit",
-        refundKopecks,
-        "refund",
+        `Заказ отклонён, средства (${retailRub} ₽) возвращены на баланс: ${order.title}`,
+        true,
+      ),
+      auditStatement(
+        order.user_id,
+        "order.refunded",
         "order",
         order.id,
-        `refund:order:${order.id}`,
-        `Возврат за заказ: ${order.title}`,
-        nowIso,
-        refundKopecks,
+        { reason, refundKopecks: retailKopecks },
+        true,
       ),
+      sql
+        .prepare(
+          "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE changes()>0 AND ?>0 ON CONFLICT(user_id,idempotency_key) DO NOTHING",
+        )
+        .bind(
+          randomUUID(),
+          order.user_id,
+          "credit",
+          retailKopecks,
+          "refund",
+          "order",
+          order.id,
+          `refund:order:${order.id}`,
+          `Возврат за заказ: ${order.title}`,
+          nowIso,
+          retailKopecks,
+        ),
+      sql
+        .prepare(
+          "UPDATE subscriptions SET status='canceled',auto_renew=0,updated_at=? WHERE order_id IN (SELECT id FROM orders WHERE id=? AND status='failed') AND status IN ('active','past_due','suspended')",
+        )
+        .bind(nowIso, order.id),
+    );
+    return;
+  }
+
+  const [claimFail] = await batch(
     sql
-    .prepare(
-      "UPDATE subscriptions SET status='canceled',updated_at=? WHERE order_id IN (SELECT id FROM orders WHERE id=? AND status='failed') AND status IN ('active','suspended')",
-    )
-    .bind(nowIso, order.id),
+      .prepare(
+        "UPDATE orders SET status='failed',updated_at=? WHERE id=? AND status IN ('paid','provisioning')",
+      )
+      .bind(nowIso, order.id),
+    sql
+      .prepare(
+        "UPDATE subscriptions SET status='canceled',auto_renew=0,updated_at=? WHERE order_id=? AND service_id IS NULL AND status IN ('active','past_due','suspended')",
+      )
+      .bind(nowIso, order.id),
+    ...(orderPayment.wallet_reserved_kopecks > 0
+      ? [
+          sql
+            .prepare(
+              "INSERT INTO ledger_entries (id,user_id,direction,amount_kopecks,kind,reference_type,reference_id,idempotency_key,note,created_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM orders WHERE id=? AND status='failed') ON CONFLICT(user_id,idempotency_key) DO NOTHING",
+            )
+            .bind(
+              randomUUID(),
+              order.user_id,
+              "credit",
+              orderPayment.wallet_reserved_kopecks,
+              "refund",
+              "order",
+              order.id,
+              `refund:order-wallet:${order.id}`,
+              `Возврат резерва баланса за отклонённый заказ: ${order.title}`,
+              nowIso,
+              order.id,
+            ),
+          activityStatement(
+            order.user_id,
+            `Возвращена часть оплаты (${Math.round(orderPayment.wallet_reserved_kopecks / 100)} ₽) на баланс: ${order.title}`,
+            true,
+          ),
+        ]
+      : []),
+    auditStatement(
+      order.user_id,
+      "order.refunded",
+      "order",
+      order.id,
+      {
+        reason,
+        walletRefundKopecks: orderPayment.wallet_reserved_kopecks,
+        cardRefundPendingKopecks: Math.max(
+          0,
+          orderPayment.amount_kopecks - (orderPayment.refunded_kopecks || 0),
+        ),
+      },
+      true,
+    ),
   );
+
+  if (!claimFail.meta.changes) return;
+
+  const cardRefundKopecks = Math.max(
+    0,
+    orderPayment.amount_kopecks - (orderPayment.refunded_kopecks || 0),
+  );
+  if (cardRefundKopecks > 0 && orderPayment.external_id) {
+    try {
+      const ykRefund = await createYooKassaRefund({
+        externalPaymentId: orderPayment.external_id,
+        amountKopecks: cardRefundKopecks,
+        description: `Возврат за отклонённый заказ: ${order.title}`,
+        idempotenceKey: `refund-order:${order.id}:${orderPayment.id}`,
+      });
+      const refundIso = new Date().toISOString();
+      const cardRub = Math.round((cardRefundKopecks / 100) * 100) / 100;
+      if (ykRefund.status === "canceled") {
+        await batch(
+          sql
+            .prepare(
+              "UPDATE orders SET status='needs_review',updated_at=? WHERE id=?",
+            )
+            .bind(refundIso, order.id),
+          sql
+            .prepare(
+              "UPDATE payments SET refund_status='failed',updated_at=? WHERE id=?",
+            )
+            .bind(refundIso, orderPayment.id),
+          auditStatement(
+            order.user_id,
+            "order.refund_needs_review",
+            "order",
+            order.id,
+            { reason, refundId: ykRefund.id, status: ykRefund.status },
+          ),
+        );
+      } else if (ykRefund.status === "succeeded") {
+        await batch(
+          sql
+            .prepare(
+              "UPDATE payments SET refund_status='succeeded',refunded_kopecks=MIN(amount_kopecks,COALESCE(refunded_kopecks,0)+?),updated_at=? WHERE id=?",
+            )
+            .bind(cardRefundKopecks, refundIso, orderPayment.id),
+          activityStatement(
+            order.user_id,
+            `Оформлен возврат на карту (${cardRub} ₽) за заказ: ${order.title}`,
+          ),
+          auditStatement(
+            order.user_id,
+            "billing.refund_succeeded",
+            "yookassa_refund",
+            ykRefund.id,
+            {
+              paymentId: orderPayment.id,
+              orderId: order.id,
+              refundKopecks: cardRefundKopecks,
+              debitedWallet: false,
+            },
+          ),
+        );
+      } else {
+        await batch(
+          sql
+            .prepare(
+              "UPDATE payments SET refund_status='pending',updated_at=? WHERE id=?",
+            )
+            .bind(refundIso, orderPayment.id),
+          activityStatement(
+            order.user_id,
+            `Запущен возврат на карту (${cardRub} ₽) за заказ: ${order.title}`,
+          ),
+          auditStatement(
+            order.user_id,
+            "order.card_refund_pending",
+            "order",
+            order.id,
+            { paymentId: orderPayment.id, refundId: ykRefund.id },
+          ),
+        );
+      }
+    } catch (refundError) {
+      const errIso = new Date().toISOString();
+      await batch(
+        sql
+          .prepare(
+            "UPDATE orders SET status='needs_review',updated_at=? WHERE id=?",
+          )
+          .bind(errIso, order.id),
+        sql
+          .prepare(
+            "UPDATE payments SET refund_status='failed',updated_at=? WHERE id=?",
+          )
+          .bind(errIso, orderPayment.id),
+        auditStatement(
+          order.user_id,
+          "order.refund_needs_review",
+          "order",
+          order.id,
+          {
+            reason,
+            error:
+              refundError instanceof Error
+                ? refundError.message
+                : String(refundError),
+          },
+        ),
+      );
+    }
+  }
 }
 
 async function persistPayloadProgress(
@@ -526,7 +716,7 @@ async function provisionDomainJob(
               fqdn: ascii,
               period,
               ...(twPersonId ? { person_id: twPersonId } : {}),
-              is_autoprolong_enabled: true,
+              is_autoprolong_enabled: false,
               is_whois_privacy_enabled: isWhoisPrivacy,
             })
           : await createDomainRequest({
@@ -534,7 +724,7 @@ async function provisionDomainJob(
               fqdn: ascii,
               person_id: twPersonId!,
               period,
-              is_autoprolong_enabled: true,
+              is_autoprolong_enabled: false,
               is_whois_privacy_enabled: isWhoisPrivacy,
             });
 
@@ -638,16 +828,65 @@ async function provisionDomainJob(
         JSON.stringify(metadata),
       );
 
+  const existingSub =
+    action === "prolong" && existing?.id
+      ? ((await sql
+          .prepare(
+            "SELECT id,next_charge_at FROM subscriptions WHERE user_id=? AND service_id=? AND status IN ('active','past_due','suspended') ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(job.user_id, serviceId)) as
+          | { id: string; next_charge_at: number | null }
+          | undefined)
+      : undefined;
+
+  const parsedRenewalMs = Date.parse(renewalIso);
+  const extendedNextChargeAt = Number.isFinite(parsedRenewalMs)
+    ? parsedRenewalMs
+    : Math.max(Date.now(), existingSub?.next_charge_at ?? Date.now()) +
+      years * 365 * 86_400_000;
+  const subNowIso = new Date().toISOString();
+
   await batch(
     serviceWrite,
-    sql
-      .prepare("UPDATE subscriptions SET service_id=?,updated_at=? WHERE order_id=?")
-      .bind(serviceId, new Date().toISOString(), order.id),
+    ...(existingSub
+      ? [
+          sql
+            .prepare(
+              `UPDATE subscriptions
+               SET status='active',grace_until=NULL,next_charge_at=?,
+                   cost_kopecks=?,retail_kopecks=?,approved_retail_kopecks=?,
+                   pending_retail_kopecks=NULL,
+                   notice_7d_sent_for=NULL,notice_24h_sent_for=NULL,
+                   low_balance_notified_for=NULL,suspended_notified_for=NULL,
+                   updated_at=?
+               WHERE id=?`,
+            )
+            .bind(
+              extendedNextChargeAt,
+              (order.cost_amount ?? order.amount) * 100,
+              (order.retail_amount ?? order.amount) * 100,
+              (order.retail_amount ?? order.amount) * 100,
+              subNowIso,
+              existingSub.id,
+            ),
+          sql
+            .prepare(
+              "UPDATE subscriptions SET status='canceled',auto_renew=0,updated_at=? WHERE order_id=? AND id!=?",
+            )
+            .bind(subNowIso, order.id, existingSub.id),
+        ]
+      : [
+          sql
+            .prepare(
+              "UPDATE subscriptions SET service_id=?,updated_at=? WHERE order_id=?",
+            )
+            .bind(serviceId, subNowIso, order.id),
+        ]),
     sql
       .prepare("UPDATE orders SET status=?,updated_at=? WHERE id=?")
       .bind(
         status === "active" ? "active" : "provisioning",
-        new Date().toISOString(),
+        subNowIso,
         order.id,
       ),
     sql
@@ -951,13 +1190,12 @@ export async function syncServiceFromProvider(serviceId: string, userId?: string
   await batch(
     db()
       .prepare(
-        "UPDATE services SET status=?,details=?,renewal=?,auto_renew=?,metadata_json=? WHERE id=?",
+        "UPDATE services SET status=?,details=?,renewal=?,metadata_json=? WHERE id=?",
       )
       .bind(
         nextStatus,
         nextDetails,
         nextRenewal,
-        domainInfo.is_autoprolong_enabled ? 1 : 0,
         JSON.stringify(nextMeta),
         row.id,
       ),

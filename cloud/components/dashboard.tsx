@@ -27,7 +27,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { api, clientUuid, Logo, Modal } from "./ui";
+import { api, clientUuid, FloatingCart, Logo, Modal } from "./ui";
 import { DomainSearch, PlanCards } from "./catalog";
 import { InfraOrderForm } from "./infra-order-form";
 import { PurchaseForm } from "./purchase-form";
@@ -82,18 +82,20 @@ export function Dashboard({
   initial,
   section,
   initialCreate,
+  initialLocation,
   initialPaymentId,
 }: {
   initial: Account;
   section: Section;
   initialCreate?: string;
+  initialLocation?: string;
   initialPaymentId?: string;
 }) {
   const [account, setAccount] = useState(initial);
   const [menu, setMenu] = useState(false);
   const [modal, setModal] = useState<
     "server" | "domain" | "infra" | "balance" | "notifications" | null
-  >(initialCreate ? "server" : null);
+  >(initialCreate ? (section === "domains" ? "domain" : "server") : null);
   const [selection, setSelection] = useState(initialCreate || "project");
   const [detail, setDetail] = useState<Service | null>(null);
   const [toast, setToast] = useState("");
@@ -111,6 +113,10 @@ export function Dashboard({
     (service) => service.kind !== "vps" && service.kind !== "domain",
   );
   const s3Buckets = account.services.filter((service) => service.kind === "s3");
+  const unpaidOrders = account.orders.filter(
+    (order) => order.status === "draft" || Boolean(order.pendingPayment),
+  );
+  const unpaidTotal = unpaidOrders.reduce((sum, order) => sum + order.amount, 0);
   const monthly = account.services
     .filter((service) => service.kind !== "domain")
     .reduce((sum, service) => sum + service.price, 0);
@@ -129,7 +135,11 @@ export function Dashboard({
         if (!active) return;
         setAccount(next as Account);
         if (result.status === "succeeded") {
-          setToast("Оплата подтверждена, баланс пополнен.");
+          setToast(
+            result.purpose === "order"
+              ? "Оплата заказа подтверждена, запускаем услугу…"
+              : "Оплата подтверждена, баланс пополнен.",
+          );
         } else if (result.status === "canceled") {
           setToast("Платёж отменён.");
         } else {
@@ -336,10 +346,20 @@ export function Dashboard({
       </>
     );
   }
-  async function payOrder(orderId: string) {
+  async function payOrder(
+    orderId: string,
+    mode: "wallet" | "card" | "split" = "wallet",
+  ) {
     setPayingOrderId(orderId);
     try {
-      const result = await api(`/api/orders/${encodeURIComponent(orderId)}/pay`, {});
+      const result = await api(
+        `/api/orders/${encodeURIComponent(orderId)}/pay`,
+        mode === "wallet" ? {} : { mode, requestKey: clientUuid() },
+      );
+      if (result.confirmationUrl && typeof window !== "undefined") {
+        window.location.href = String(result.confirmationUrl);
+        return;
+      }
       await refresh();
       setToast(
         result.alreadyPaid
@@ -348,10 +368,45 @@ export function Dashboard({
             ? "Заказ оплачен, услуга готова к работе."
             : result.status === "provisioning"
               ? "Заказ оплачен, запускаем создание услуги…"
-              : "Заказ оплачен с баланса и передан в очередь запуска.",
+              : "Заказ оплачен и передан в очередь запуска.",
       );
     } catch (error) {
       await refresh().catch(() => null);
+      setToast((error as Error).message);
+    } finally {
+      setPayingOrderId(null);
+    }
+  }
+  async function syncPendingPayment(paymentId: string) {
+    setPayingOrderId(paymentId);
+    try {
+      const res = await api(
+        `/api/billing/payments/${encodeURIComponent(paymentId)}/sync`,
+        {},
+      );
+      await refresh();
+      setToast(
+        res.status === "succeeded"
+          ? "Оплата подтверждена."
+          : res.status === "canceled"
+            ? "Платёж отменён, резерв возвращён на баланс."
+            : "Платёж ещё ожидает подтверждения в ЮKassa.",
+      );
+    } catch (error) {
+      setToast((error as Error).message);
+    } finally {
+      setPayingOrderId(null);
+    }
+  }
+  async function cancelOrderPayment(orderId: string) {
+    setPayingOrderId(orderId);
+    try {
+      await api(`/api/orders/${encodeURIComponent(orderId)}/pay`, {
+        action: "cancel",
+      });
+      await refresh();
+      setToast("Ожидающий платёж отменён.");
+    } catch (error) {
       setToast((error as Error).message);
     } finally {
       setPayingOrderId(null);
@@ -378,6 +433,7 @@ export function Dashboard({
     if (status === "paid") return { text: "Оплачен", green: true };
     if (status === "provisioning") return { text: "Создаётся", green: true };
     if (status === "active") return { text: "Выполнен", green: true };
+    if (status === "needs_review") return { text: "На проверке", green: false };
     if (status === "failed") return { text: "Отклонён (возврат)", green: false };
     return { text: "Черновик", green: false };
   }
@@ -396,14 +452,26 @@ export function Dashboard({
           </thead>
           <tbody>
             {account.orders.map((order) => {
-              const badge = orderStatusLabel(order.status);
+              const pending = order.pendingPayment;
+              const badge = pending
+                ? { text: "Ожидает оплаты", green: false }
+                : orderStatusLabel(order.status);
               const canDelete =
-                order.status === "draft" ||
-                order.status === "demo" ||
-                order.status === "failed";
-              const canPay = !account.user.demo && order.status === "draft";
+                !pending &&
+                (order.status === "draft" ||
+                  order.status === "demo" ||
+                  order.status === "failed");
+              const canPay =
+                !account.user.demo && order.status === "draft" && !pending;
+              const canCardPay =
+                canPay &&
+                Boolean(account.yookassaEnabled) &&
+                account.balance < order.amount;
+              const canSplitPay = canCardPay && account.balance > 0;
               const isBusy =
-                payingOrderId === order.id || deletingOrderId === order.id;
+                payingOrderId === order.id ||
+                (pending ? payingOrderId === pending.id : false) ||
+                deletingOrderId === order.id;
               return (
                 <tr key={order.id}>
                   <td>
@@ -420,19 +488,66 @@ export function Dashboard({
                     </span>
                   </td>
                   <td className="order-actions-cell">
-                    {canPay || canDelete ? (
+                    {pending ? (
+                      <div className="order-actions-group">
+                        {pending.confirmationUrl && (
+                          <a
+                            className="button button-small button-outline"
+                            href={pending.confirmationUrl}
+                          >
+                            Оплатить ({money(pending.amountRub)})
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          className="button button-small button-outline"
+                          disabled={isBusy}
+                          onClick={() => syncPendingPayment(pending.id)}
+                        >
+                          Проверить
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-small button-order-delete"
+                          disabled={isBusy}
+                          onClick={() => cancelOrderPayment(order.id)}
+                        >
+                          Отменить платёж
+                        </button>
+                      </div>
+                    ) : canPay || canDelete ? (
                       <div className="order-actions-group">
                         {canPay && (
                           <button
                             type="button"
                             className="button button-small button-outline"
                             disabled={isBusy}
-                            onClick={() => payOrder(order.id)}
+                            onClick={() => payOrder(order.id, "wallet")}
                           >
                             {payingOrderId === order.id && (
                               <LoaderCircle size={14} className="spin" />
                             )}
                             Оплатить с баланса
+                          </button>
+                        )}
+                        {canSplitPay && (
+                          <button
+                            type="button"
+                            className="button button-small button-outline"
+                            disabled={isBusy}
+                            onClick={() => payOrder(order.id, "split")}
+                          >
+                            С баланса + картой
+                          </button>
+                        )}
+                        {canCardPay && (
+                          <button
+                            type="button"
+                            className="button button-small button-outline"
+                            disabled={isBusy}
+                            onClick={() => payOrder(order.id, "card")}
+                          >
+                            Картой (ЮKassa)
                           </button>
                         )}
                         {canDelete && (
@@ -1053,6 +1168,9 @@ export function Dashboard({
           </footer>
         </main>
       </div>
+      {section !== "orders" && !modal && !detail && !menu && (
+        <FloatingCart count={unpaidOrders.length} totalRub={unpaidTotal} />
+      )}
       {toast && (
         <div className="toast" role="status">
           <Check size={18} />
@@ -1074,6 +1192,7 @@ export function Dashboard({
           <PurchaseForm
             kind={modal === "server" ? "vps" : "domain"}
             selection={selection}
+            initialLocation={modal === "server" ? initialLocation : undefined}
             persons={account.domainPersons}
             sshKeys={account.sshKeys}
             demo={account.user.demo}
@@ -1378,14 +1497,22 @@ function ProfileForm({
                 Данные для регистрации доменов (хранятся в зашифрованном виде).
               </p>
             </div>
-            <button
-              type="button"
-              className="button button-small button-outline"
-              onClick={() => setPersonOpen(!personOpen)}
-            >
-              {personOpen ? "Скрыть форму" : "Добавить профиль"}
-            </button>
+            {account.salesAllowed && account.pilotAllowed !== false && (
+              <button
+                type="button"
+                className="button button-small button-outline"
+                onClick={() => setPersonOpen(!personOpen)}
+              >
+                {personOpen ? "Скрыть форму" : "Добавить профиль"}
+              </button>
+            )}
           </div>
+          {(!account.salesAllowed || account.pilotAllowed === false) && (
+            <p className="small muted">
+              Сохранение персональных и паспортных данных отключено до запуска
+              продаж.
+            </p>
+          )}
           {persons.length > 0 ? (
             <div className="person-list">
               {persons.map((person) => (

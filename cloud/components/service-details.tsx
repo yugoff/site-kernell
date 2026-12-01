@@ -17,6 +17,7 @@ import { api, SelectField } from "./ui";
 import { DomainMailEditor, InfraServiceControls } from "./infra-service-details";
 import {
   dateLabel,
+  money,
   type Service,
   type SshKeySummary,
 } from "@cloud/lib/catalog";
@@ -641,6 +642,67 @@ export function ServiceDetails({
           <span />
         </button>
       </div>
+
+      {!demo && service.pendingPriceRub && service.pendingPriceRub > service.price && (
+        <div className="detail-renewal">
+          <div>
+            <strong>Цена продления изменилась на {money(service.pendingPriceRub)}</strong>
+            <span className="small muted">
+              Автопродление на паузе до вашего подтверждения новой цены.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="button button-small button-accent"
+            disabled={busy}
+            onClick={() => act("approve_renewal_price")}
+          >
+            Подтвердить {money(service.pendingPriceRub)}
+          </button>
+        </div>
+      )}
+
+      {!demo &&
+        (service.subscriptionStatus === "active" ||
+          service.subscriptionStatus === "suspended") && (
+          <div className="detail-renewal">
+            <div>
+              <strong>
+                {service.subscriptionStatus === "suspended"
+                  ? "Услуга приостановлена за неуплату"
+                  : "Ручное продление"}
+              </strong>
+              <span className="small muted">
+                {service.subscriptionStatus === "suspended" && service.graceUntil
+                  ? `Восстановление доступно до ${dateLabel(service.graceUntil)}`
+                  : `Стоимость продления: ${money(service.pendingPriceRub || service.renewalPriceRub || service.price)}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              className={`button button-small ${
+                service.subscriptionStatus === "suspended"
+                  ? "button-accent"
+                  : "button-outline"
+              }`}
+              disabled={busy}
+              onClick={() =>
+                act("renew", {
+                  expectedPriceRub:
+                    service.pendingPriceRub ||
+                    service.renewalPriceRub ||
+                    service.price,
+                })
+              }
+            >
+              {service.subscriptionStatus === "suspended"
+                ? service.kind === "vps"
+                  ? "Восстановить сервер"
+                  : "Восстановить и продлить"
+                : "Продлить сейчас"}
+            </button>
+          </div>
+        )}
 
       <p className="small muted">
         {demo

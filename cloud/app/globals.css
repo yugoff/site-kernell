@@ -2874,6 +2874,74 @@ td {
   width: 24px;
   height: 24px;
 }
+.floating-cart {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 55;
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 14px 10px 12px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--paper);
+  border: 1px solid #4d1221;
+  box-shadow: 0 20px 38px -14px rgb(101 26 45 / 0.55),
+    0 6px 16px rgb(29 26 27 / 0.16);
+  transition: transform 180ms var(--ease-out),
+    background 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out);
+}
+.floating-cart:hover {
+  background: #4e1322;
+  transform: translateY(-2px);
+  box-shadow: 0 24px 44px -14px rgb(101 26 45 / 0.65),
+    0 8px 20px rgb(29 26 27 / 0.22);
+}
+.floating-cart:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.floating-cart-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgb(255 253 249 / 0.14);
+  flex-shrink: 0;
+}
+.floating-cart-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.1;
+  gap: 2px;
+}
+.floating-cart-text strong {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.floating-cart-text small {
+  font-size: 11px;
+  color: rgb(255 253 249 / 0.82);
+}
+.floating-cart-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
 .modal {
   width: min(550px, calc(100% - 32px));
   max-height: calc(100svh - 48px);
@@ -3839,6 +3907,18 @@ td {
     bottom: 16px;
     font-size: 12px;
     padding: 12px;
+  }
+  .floating-cart {
+    right: 16px;
+    bottom: 16px;
+    padding: 8px 12px 8px 10px;
+    gap: 8px;
+  }
+  .floating-cart-text strong {
+    font-size: 12px;
+  }
+  .floating-cart + .toast {
+    bottom: 78px;
   }
   .modal {
     padding: 23px;

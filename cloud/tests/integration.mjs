@@ -168,10 +168,12 @@ after(async () => {
     }
   }
   if (mailServer) {
-    await new Promise((resolve) => mailServer.close(resolve));
+    mailServer.closeAllConnections?.();
+    await Promise.race([new Promise((resolve) => mailServer.close(resolve)), delay(2000)]);
   }
   if (yookassaServer) {
-    await new Promise((resolve) => yookassaServer.close(resolve));
+    yookassaServer.closeAllConnections?.();
+    await Promise.race([new Promise((resolve) => yookassaServer.close(resolve)), delay(2000)]);
   }
   if (directory) await rm(directory, { recursive: true, force: true });
 });
@@ -914,6 +916,28 @@ test("default Worker keeps payments disabled even with provider credentials", as
     assert.equal((await request("/api/auth/verify-email", { token })).status, 200);
     const topup = await request("/api/billing/topup", { amountRub: 1000, requestKey: "read-only-topup" });
     assert.equal(topup.status, 503);
+    assert.equal((await request("/api/persons", { type: "person", name: "Тест" })).status, 503);
+    assert.equal((await request("/api/persons", { id: "missing" }, { method: "PUT" })).status, 503);
+    assert.equal(
+      (
+        await request("/api/orders", {
+          kind: "s3",
+          name: "preview-bucket",
+          requestKey: "read-only-s3",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await request("/api/infra/resources", {
+          kind: "vpc",
+          name: "preview-vpc",
+        })
+      ).status,
+      403,
+    );
+    assert.equal((await guest.request("/api/account")).data.salesAllowed, false);
     const draft = await request("/api/orders", {
       kind: "vps",
       name: "preview-server",
@@ -1895,6 +1919,7 @@ describe("phase 3 & 4: live Timeweb provisioning, infra, domain mail and isolati
       TIMEWEB_API_URL: `http://127.0.0.1:${twPort}`,
       TIMEWEB_WEBHOOK_SECRET: "tw-hook-secret",
       CLOUD_SALES_ENABLED: "true",
+      CLOUD_FIRST_RELEASE_ONLY: "false",
     });
     let twLogs = "";
     twChild.stdout.on("data", (c) => {
@@ -1926,7 +1951,10 @@ describe("phase 3 & 4: live Timeweb provisioning, infra, domain mail and isolati
       }
     }
     for (const srv of [twMailServer, twYkServer, twApiServer]) {
-      if (srv) await new Promise((r) => srv.close(r));
+      if (srv) {
+        srv.closeAllConnections?.();
+        await Promise.race([new Promise((r) => srv.close(r)), delay(2000)]);
+      }
     }
     if (twDir) await rm(twDir, { recursive: true, force: true });
   });
@@ -2533,5 +2561,993 @@ describe("phase 3 & 4: live Timeweb provisioning, infra, domain mail and isolati
     const infraPage = await userA.request("/dashboard/infra");
     assert.equal(infraPage.status, 200);
     assert.match(infraPage.data, /Облачная инфраструктура/);
+  });
+});
+
+describe("phase 5: launch readiness (Postbox, pilot caps, split pay/refunds, strict VPS, renewals & ops)", () => {
+  let p5Child, p5Dir, p5Base, postboxServer, p5YkServer, p5TwServer;
+  const postboxEmails = [];
+  const p5YkPayments = new Map();
+  const p5YkRefunds = new Map();
+  const p5State = {
+    failRefund: false,
+    presetCost: 500,
+    takenFqdns: new Set(["taken-split.ru"]),
+    servers: new Map(),
+    domains: new Map(),
+    domainRequests: [],
+    persons: [],
+  };
+
+  before(async () => {
+    p5Dir = await mkdtemp(path.join(tmpdir(), "kernell-cloud-p5-"));
+
+    postboxServer = createHttpServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/v2/email/outbound-emails") {
+          const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          postboxEmails.push({
+            headers: req.headers,
+            payload,
+          });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ MessageId: `pb-${postboxEmails.length}` }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => postboxServer.listen(0, "127.0.0.1", r));
+    const postboxPort = postboxServer.address().port;
+
+    const expectedYkAuth = `Basic ${Buffer.from("p5-shop:p5-secret").toString("base64")}`;
+    p5YkServer = createHttpServer((req, res) => {
+      if (req.headers.authorization !== expectedYkAuth) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end('{"code":"unauthorized"}');
+        return;
+      }
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/payments") {
+          const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const id = `yk-p5-${p5YkPayments.size + 1}`;
+          const payment = {
+            id,
+            status: "pending",
+            paid: false,
+            amount: payload.amount,
+            confirmation: {
+              type: "redirect",
+              confirmation_url: `https://yookassa.example.test/checkout/${id}`,
+            },
+            metadata: payload.metadata,
+            created_at: new Date().toISOString(),
+          };
+          p5YkPayments.set(id, payment);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payment));
+          return;
+        }
+        if (req.method === "GET" && req.url?.startsWith("/payments/")) {
+          const id = decodeURIComponent(req.url.slice("/payments/".length));
+          const p = p5YkPayments.get(id);
+          res.writeHead(p ? 200 : 404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(p || { code: "not_found" }));
+          return;
+        }
+        if (req.method === "POST" && req.url === "/refunds") {
+          if (p5State.failRefund) {
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end('{"code":"refund_gateway_error"}');
+            return;
+          }
+          const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const id = `rf-p5-${p5YkRefunds.size + 1}`;
+          const refund = {
+            id,
+            payment_id: payload.payment_id,
+            status: "succeeded",
+            amount: payload.amount,
+            description: payload.description,
+            created_at: new Date().toISOString(),
+          };
+          p5YkRefunds.set(id, refund);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(refund));
+          return;
+        }
+        if (req.method === "GET" && req.url?.startsWith("/refunds/")) {
+          const id = decodeURIComponent(req.url.slice("/refunds/".length));
+          const r = p5YkRefunds.get(id);
+          res.writeHead(r ? 200 : 404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(r || { code: "not_found" }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => p5YkServer.listen(0, "127.0.0.1", r));
+    const p5YkPort = p5YkServer.address().port;
+
+    p5TwServer = createHttpServer((req, res) => {
+      if (req.headers.authorization !== "Bearer p5-tw-token") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end('{"error_code":"unauthorized"}');
+        return;
+      }
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+        const body = chunks.length
+          ? JSON.parse(Buffer.concat(chunks).toString("utf8"))
+          : {};
+        const ok = (data, status = 200) => {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ response_id: `p5-tw-${Date.now()}`, ...data }));
+        };
+
+        if (req.method === "GET" && pathname === "/api/v1/projects") {
+          return ok({ projects: [{ id: 8801, name: "p5-main", is_default: true }] });
+        }
+        if (req.method === "POST" && pathname === "/api/v1/projects") {
+          return ok({ project: { id: 8801, name: body.name, description: body.description || "" } }, 201);
+        }
+        if (req.method === "GET" && pathname === "/api/v1/presets/servers") {
+          return ok({
+            server_presets: [
+              {
+                id: 101,
+                price: p5State.presetCost,
+                cpu: 2,
+                cpu_frequency: "3.3 GHz",
+                ram: 4096,
+                disk: 51200,
+                disk_type: "nvme",
+                bandwidth: 200,
+                location: "ru-1",
+                description_short: "Cloud-50",
+                is_allowed_local_network: true,
+              },
+              {
+                id: 102,
+                price: 300,
+                cpu: 1,
+                cpu_frequency: "3.3 GHz",
+                ram: 2048,
+                disk: 25600,
+                disk_type: "nvme",
+                bandwidth: 200,
+                location: "ru-2",
+                description_short: "Start-25",
+                is_allowed_local_network: true,
+              },
+            ],
+          });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/os/servers") {
+          return ok({
+            servers_os: [
+              { id: 79, family: "linux", name: "ubuntu", version: "24.04" },
+            ],
+          });
+        }
+        if (req.method === "GET" && pathname === "/api/v2/locations") {
+          return ok({
+            locations: [
+              { location: "ru-1", location_code: "ru-1", is_default: true, availability_zones: ["msk-1"] },
+              { location: "ru-2", location_code: "ru-2", is_default: false, availability_zones: ["spb-1"] },
+            ],
+          });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/configurator/servers") {
+          return ok({ server_configurators: [] });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/software/servers") {
+          return ok({ servers_software: [] });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/tlds") {
+          return ok({
+            top_level_domains: [
+              {
+                id: 1,
+                name: ".ru",
+                price: 200,
+                prolong_price: 250,
+                transfer: 200,
+                is_published: true,
+                allowed_buy_periods: [{ period: "P1Y", duration: 1, units: "year" }],
+              },
+            ],
+          });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/ssh-keys") {
+          return ok({ ssh_keys: [] });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/account/finances") {
+          return ok({ finances: { balance: 10000, currency: "RUB", hours_left: 500 } });
+        }
+        if (req.method === "GET" && pathname === "/api/v1/account/status") {
+          return ok({ status: { is_blocked: false, is_permanent_blocked: false } });
+        }
+        if (req.method === "POST" && pathname === "/api/v1/persons") {
+          const person = { id: 901 + p5State.persons.length, ...body };
+          p5State.persons.push(person);
+          return ok({ person }, 201);
+        }
+        if (req.method === "POST" && pathname === "/api/v1/servers") {
+          const id = 7001 + p5State.servers.size;
+          const server = {
+            id,
+            name: body.name,
+            created_at: new Date().toISOString(),
+            os: { id: 79, name: "ubuntu", version: "24.04" },
+            preset_id: body.preset_id,
+            location: "ru-1",
+            status: "on",
+            cpu: 2,
+            ram: 4096,
+            disks: [{ id: 1, size: 51200, used: 1024, type: "nvme", system_name: "vda" }],
+            vnc_pass: "P5Vnc!1",
+            root_pass: "P5Root!1",
+            networks: [{ type: "public", ips: [{ type: "ipv4", ip: "198.51.100.77", is_main: true }] }],
+          };
+          p5State.servers.set(id, server);
+          return ok({ server }, 201);
+        }
+        const srvMatch = /^\/api\/v1\/servers\/(\d+)(?:\/(.*))?$/.exec(pathname);
+        if (srvMatch) {
+          const id = Number(srvMatch[1]);
+          const sub = srvMatch[2] || "";
+          const server = p5State.servers.get(id);
+          if (!server) return ok({ error_code: "not_found" }, 404);
+          if (!sub && req.method === "GET") return ok({ server });
+          if (!sub && req.method === "DELETE") {
+            p5State.servers.delete(id);
+            return ok({ server_delete: { is_moved_in_quarantine: false } });
+          }
+          if (sub === "action" && req.method === "POST") {
+            if (body.action === "start") server.status = "on";
+            if (body.action === "shutdown" || body.action === "hard_shutdown") server.status = "off";
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+        }
+        if (req.method === "GET" && pathname.startsWith("/api/v1/check-domain/")) {
+          const fqdn = decodeURIComponent(pathname.slice("/api/v1/check-domain/".length));
+          return ok({ is_domain_available: !p5State.takenFqdns.has(fqdn) });
+        }
+        if (req.method === "POST" && pathname === "/api/v1/domains-requests") {
+          const reqId = 600 + p5State.domainRequests.length;
+          const record = {
+            id: reqId,
+            action: body.action,
+            fqdn: body.fqdn,
+            period: body.period || "P1Y",
+            is_autoprolong_enabled: body.is_autoprolong_enabled,
+            request_status: "in_process",
+          };
+          p5State.domainRequests.push(record);
+          return ok({ request: record }, 201);
+        }
+        if (req.method === "PATCH" && pathname.startsWith("/api/v1/domains-requests/")) {
+          const reqId = Number(pathname.slice("/api/v1/domains-requests/".length));
+          const found = p5State.domainRequests.find((r) => r.id === reqId);
+          if (!found) return ok({ message: "Not found" }, 404);
+          found.request_status = "done";
+          const nextExp = new Date(Date.now() + 365 * 86_400_000).toISOString();
+          p5State.domains.set(found.fqdn, {
+            id: 950 + p5State.domains.size,
+            fqdn: found.fqdn,
+            domain_status: "registered",
+            request_status: "done",
+            is_autoprolong_enabled: Boolean(found.is_autoprolong_enabled),
+            paid_till: nextExp,
+            expiration: nextExp,
+          });
+          return ok({ request: found });
+        }
+        if (req.method === "GET" && pathname.startsWith("/api/v1/domains-requests/")) {
+          const reqId = Number(pathname.slice("/api/v1/domains-requests/".length));
+          const found = p5State.domainRequests.find((r) => r.id === reqId);
+          return ok({ request: found }, found ? 200 : 404);
+        }
+        const domMatch = /^\/api\/v1\/domains\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+        if (domMatch) {
+          const fqdn = decodeURIComponent(domMatch[1]);
+          const sub = domMatch[2] || "";
+          const dom = p5State.domains.get(fqdn);
+          if (!dom) return ok({ message: "Not found" }, 404);
+          if (!sub && req.method === "GET") return ok({ domain: dom });
+          if (!sub && req.method === "PATCH") {
+            if (typeof body.is_autoprolong_enabled === "boolean") {
+              dom.is_autoprolong_enabled = body.is_autoprolong_enabled;
+            }
+            return ok({ domain: dom });
+          }
+          if (sub === "name-servers" && req.method === "GET") {
+            return ok({ name_servers: [{ items: [{ host: "ns1.timeweb.ru" }, { host: "ns2.timeweb.ru" }] }] });
+          }
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => p5TwServer.listen(0, "127.0.0.1", r));
+    const p5TwPort = p5TwServer.address().port;
+
+    const listener = createServer();
+    await new Promise((r) => listener.listen(0, "127.0.0.1", r));
+    const port = listener.address().port;
+    await new Promise((r) => listener.close(r));
+    p5Base = `http://127.0.0.1:${port}`;
+
+    p5Child = await startWorker(p5Dir, port, {
+      CLOUD_ORIGIN: p5Base,
+      CLOUD_DEMO_ENABLED: "true",
+      CLOUD_DATA_ENCRYPTION_KEY:
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      MAILER_WEBHOOK_URL: "",
+      POSTBOX_ACCESS_KEY_ID: "postbox-test-key",
+      POSTBOX_SECRET_ACCESS_KEY: "postbox-test-secret",
+      POSTBOX_ENDPOINT: `http://127.0.0.1:${postboxPort}/v2/email/outbound-emails`,
+      MAILER_FROM: "notifications@cloud.kernell.ru",
+      YOOKASSA_SHOP_ID: "p5-shop",
+      YOOKASSA_SECRET_KEY: "p5-secret",
+      YOOKASSA_API_URL: `http://127.0.0.1:${p5YkPort}`,
+      YOOKASSA_VERIFY_WEBHOOK_IP: "true",
+      CLOUD_INTERNAL_SECRET: "p5-internal-secret",
+      TIMEWEB_TOKEN: "p5-tw-token",
+      TIMEWEB_API_URL: `http://127.0.0.1:${p5TwPort}`,
+      CLOUD_SALES_ENABLED: "true",
+      CLOUD_FIRST_RELEASE_ONLY: "true",
+      CLOUD_PILOT_ALLOWED_EMAILS: "pilot@example.test",
+      CLOUD_PILOT_SPEND_CAP_RUB: "1500",
+      CLOUD_DEFAULT_MARKUP_PERCENT: "20",
+    });
+
+    let p5Logs = "";
+    p5Child.stdout.on("data", (c) => {
+      p5Logs += c;
+    });
+    p5Child.stderr.on("data", (c) => {
+      p5Logs += c;
+    });
+    for (let i = 0; i < 100; i++) {
+      if (p5Child.exitCode !== null) throw new Error(p5Logs);
+      try {
+        if ((await fetch(p5Base, { signal: AbortSignal.timeout(1500) })).ok) return;
+      } catch {
+        // wait
+      }
+      await delay(150);
+    }
+    throw new Error(`Phase 5 server did not start: ${p5Logs}`);
+  });
+
+  after(async () => {
+    if (p5Child && p5Child.exitCode === null) {
+      const stopped = new Promise((r) => p5Child.once("exit", r));
+      p5Child.kill("SIGTERM");
+      await Promise.race([stopped, delay(4000)]);
+      if (p5Child.exitCode === null) {
+        p5Child.kill("SIGKILL");
+        await stopped;
+      }
+    }
+    for (const srv of [postboxServer, p5YkServer, p5TwServer]) {
+      if (srv) {
+        srv.closeAllConnections?.();
+        await Promise.race([new Promise((r) => srv.close(r)), delay(2000)]);
+      }
+    }
+    if (p5Dir) await rm(p5Dir, { recursive: true, force: true });
+  });
+
+  async function runP5D1(command) {
+    await exec(
+      process.execPath,
+      [
+        wrangler,
+        "d1",
+        "execute",
+        "DB",
+        "--local",
+        "--persist-to",
+        path.join(p5Dir, "d1"),
+        "--command",
+        command,
+      ],
+      { cwd: cloudDirectory, env: wranglerEnv(p5Dir) },
+    );
+  }
+
+  test("Postbox SigV4, pilot allowlist, strict VPS, split pay/refunds, Cloud renewals, grace recovery & ops API work", async () => {
+    const pilot = client(p5Base);
+    const outsider = client(p5Base);
+    const pilotEmail = "pilot@example.test";
+    const outsiderEmail = "outsider@example.test";
+
+    // 1. Registration dispatches AWS SigV4 signed request to Yandex Postbox endpoint.
+    assert.equal(
+      (
+        await pilot.request("/api/auth/register", {
+          name: "Пилот",
+          email: pilotEmail,
+          password: "pilot-password-123",
+          consent: true,
+        })
+      ).status,
+      200,
+    );
+    await delay(120);
+    const pbVerify = postboxEmails.find(
+      (m) => m.payload?.Destination?.ToAddresses?.[0] === pilotEmail,
+    );
+    assert.ok(pbVerify, "Postbox email should be dispatched");
+    assert.equal(
+      pbVerify.payload.FromEmailAddress,
+      "notifications@cloud.kernell.ru",
+    );
+    assert.match(
+      pbVerify.headers.authorization,
+      /^AWS4-HMAC-SHA256 Credential=postbox-test-key\/\d{8}\/ru-central1\/ses\/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
+    );
+    const token = pbVerify.payload.Content.Simple.Body.Text.Data.match(
+      /token=([0-9a-f]{64})/,
+    )?.[1];
+    assert.ok(token);
+    assert.equal(
+      (await pilot.request("/api/auth/verify-email", { token })).status,
+      200,
+    );
+
+    // 2. Closed pilot blocks outsider from orders/persons/topup; first-release blocks S3/VPC.
+    assert.equal(
+      (
+        await outsider.request("/api/auth/register", {
+          name: "Вне пилота",
+          email: outsiderEmail,
+          password: "outsider-password-123",
+          consent: true,
+        })
+      ).status,
+      200,
+    );
+    assert.equal((await outsider.request("/api/account")).data.pilotAllowed, false);
+    assert.equal(
+      (
+        await outsider.request("/api/orders", {
+          kind: "vps",
+          presetId: 101,
+          osId: 79,
+          location: "ru-1",
+          name: "blocked-vps",
+          requestKey: "p5-outsider-vps",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await pilot.request("/api/orders", {
+          kind: "s3",
+          name: "blocked-bucket",
+          requestKey: "p5-first-release-s3",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await pilot.request("/api/infra/resources", {
+          kind: "vpc",
+          name: "blocked-vpc",
+        })
+      ).status,
+      403,
+    );
+
+    // 3. Strict VPS matching rejects missing plan spec, location mismatch and stale price.
+    assert.equal(
+      (
+        await pilot.request("/api/orders", {
+          kind: "vps",
+          plan: "scale",
+          osId: 79,
+          location: "ru-1",
+          name: "bad-spec",
+          requestKey: "p5-bad-spec",
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await pilot.request("/api/orders", {
+          kind: "vps",
+          presetId: 101,
+          osId: 79,
+          location: "ru-2",
+          name: "bad-loc",
+          requestKey: "p5-bad-loc",
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await pilot.request("/api/orders", {
+          kind: "vps",
+          presetId: 101,
+          osId: 79,
+          location: "ru-1",
+          expectedRetailPrice: 999,
+          name: "stale-price",
+          requestKey: "p5-stale-price",
+        })
+      ).status,
+      409,
+    );
+
+    // 4. Auth destination preservation for plan+location and searched domain name.
+    const regPlanPage = await client(p5Base).request(
+      "/register?plan=project&location=ru-1",
+    );
+    assert.equal(regPlanPage.status, 200);
+    assert.match(regPlanPage.data, /create%3Dproject/);
+    assert.match(regPlanPage.data, /location%3Dru-1/);
+    const regDomainPage = await client(p5Base).request(
+      `/register?next=${encodeURIComponent("/dashboard/domains?create=my-brand.ru")}`,
+    );
+    assert.equal(regDomainPage.status, 200);
+    assert.match(regDomainPage.data, /my-brand\.ru/);
+
+    // 5. YooKassa topup & refund.succeeded webhook debit balance once idempotently.
+    const topupRes = await pilot.request("/api/billing/topup", {
+      amountRub: 500,
+      requestKey: "p5-topup-500-1",
+    });
+    assert.equal(topupRes.status, 200);
+    const ykTopup = p5YkPayments.get(topupRes.data.externalId);
+    ykTopup.status = "succeeded";
+    ykTopup.paid = true;
+    const whTopup = await fetch(`${p5Base}/api/webhooks/yookassa`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "185.71.76.10",
+      },
+      body: JSON.stringify({ event: "payment.succeeded", object: { id: ykTopup.id } }),
+    });
+    assert.equal(whTopup.status, 200);
+    assert.equal((await pilot.request("/api/account")).data.balance, 500);
+
+    const partialRefundId = "rf-manual-topup-1";
+    p5YkRefunds.set(partialRefundId, {
+      id: partialRefundId,
+      payment_id: ykTopup.id,
+      status: "succeeded",
+      amount: { value: "300.00", currency: "RUB" },
+      created_at: new Date().toISOString(),
+    });
+    for (let i = 0; i < 2; i++) {
+      const whRef = await fetch(`${p5Base}/api/webhooks/yookassa`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "185.71.76.10",
+        },
+        body: JSON.stringify({ event: "refund.succeeded", object: { id: partialRefundId } }),
+      });
+      assert.equal(whRef.status, 200);
+    }
+    assert.equal((await pilot.request("/api/account")).data.balance, 200);
+
+    // A distinct partial refund that would push the cumulative total over 500 RUB is rejected.
+    const overRefundId = "rf-manual-topup-over-limit";
+    p5YkRefunds.set(overRefundId, {
+      id: overRefundId,
+      payment_id: ykTopup.id,
+      status: "succeeded",
+      amount: { value: "201.00", currency: "RUB" },
+      created_at: new Date().toISOString(),
+    });
+    const overRefund = await fetch(`${p5Base}/api/webhooks/yookassa`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "185.71.76.10",
+      },
+      body: JSON.stringify({ event: "refund.succeeded", object: { id: overRefundId } }),
+    });
+    assert.equal(overRefund.status, 400);
+    assert.equal((await pilot.request("/api/account")).data.balance, 200);
+
+    // 6. Split payment reserves balance, blocks delete until cancel releases reserve.
+    const vpsDraft = await pilot.request("/api/orders", {
+      kind: "vps",
+      presetId: 101,
+      osId: 79,
+      location: "ru-1",
+      expectedRetailPrice: 600,
+      name: "p5-main-vps",
+      requestKey: "p5-vps-draft-1",
+    });
+    assert.equal(vpsDraft.status, 200);
+    const vpsOrderId = vpsDraft.data.id;
+
+    // Floating cart button renders in dashboard outside Orders when draft orders exist, and hides inside /dashboard/orders.
+    const dashServersHtml = await pilot.request("/dashboard/servers");
+    assert.equal(dashServersHtml.status, 200);
+    assert.match(dashServersHtml.data, /class="floating-cart"/);
+    assert.match(dashServersHtml.data, /href="\/dashboard\/orders"/);
+    const dashOrdersHtml = await pilot.request("/dashboard/orders");
+    assert.equal(dashOrdersHtml.status, 200);
+    assert.doesNotMatch(dashOrdersHtml.data, /class="floating-cart"/);
+
+    const splitInit = await pilot.request(`/api/orders/${vpsOrderId}/pay`, {
+      mode: "split",
+      requestKey: "p5-split-init-1",
+    });
+    assert.equal(splitInit.status, 200);
+    assert.equal(splitInit.data.walletReservedRub, 200);
+    assert.equal(splitInit.data.amountRub, 400);
+    assert.equal((await pilot.request("/api/account")).data.balance, 0);
+    assert.equal(
+      (
+        await pilot.request(`/api/orders?id=${encodeURIComponent(vpsOrderId)}`, undefined, {
+          method: "DELETE",
+        })
+      ).status,
+      409,
+    );
+
+    // Cancel pending payment -> 200 RUB returns cleanly.
+    const cancelRes = await pilot.request(`/api/orders/${vpsOrderId}/pay`, {
+      action: "cancel",
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.data.balanceRub, 200);
+
+    // Re-initiate split payment -> webhook succeeds -> VPS provisioned!
+    const splitPay2 = await pilot.request(`/api/orders/${vpsOrderId}/pay`, {
+      mode: "split",
+      requestKey: "p5-split-init-2",
+    });
+    assert.equal(splitPay2.status, 200);
+    const ykVps = p5YkPayments.get(splitPay2.data.externalId);
+    ykVps.status = "succeeded";
+    ykVps.paid = true;
+    const whVps = await fetch(`${p5Base}/api/webhooks/yookassa`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "185.71.76.10",
+      },
+      body: JSON.stringify({ event: "payment.succeeded", object: { id: ykVps.id } }),
+    });
+    assert.equal(whVps.status, 200);
+    const accAfterVps = (await pilot.request("/api/account")).data;
+    assert.equal(accAfterVps.balance, 0);
+    const vpsService = accAfterVps.services.find((s) => s.kind === "vps");
+    assert.ok(vpsService);
+    assert.doesNotMatch(
+      (await pilot.request("/dashboard/servers")).data,
+      /class="floating-cart"/,
+    );
+
+    // 7. Split failure triggers wallet + YooKassa refund, and refund outage marks needs_review for ops API.
+    const person = await pilot.request("/api/persons", {
+      type: "person",
+      name: "Пилотов Пилот Пилотович",
+      isResident: true,
+      birthdate: "1992-03-11",
+      passportSeries: "4515",
+      passportNumber: "334455",
+      passportDate: "2014-05-12",
+      passportPlace: "ОВД Москва",
+      postcode: "101000",
+      mailingAddress: "г. Москва, ул. Тестовая, д. 5",
+      phone: "+79005556677",
+      email: pilotEmail,
+    });
+    assert.equal(person.status, 200);
+    const personId = person.data.person.id;
+
+    // Top up 100 RUB so next taken domain uses 100 wallet + 140 card (240 retail .ru registration).
+    const topup100 = await pilot.request("/api/billing/topup", {
+      amountRub: 100,
+      requestKey: "p5-topup-100-split-fail",
+    });
+    const ykTop100 = p5YkPayments.get(topup100.data.externalId);
+    ykTop100.status = "succeeded";
+    ykTop100.paid = true;
+    await pilot.request(`/api/billing/payments/${topup100.data.paymentId}/sync`, {});
+
+    const takenDom = await pilot.request("/api/orders", {
+      kind: "domain",
+      name: "taken-split.ru",
+      personId,
+      requestKey: "p5-taken-split-ru",
+    });
+    assert.equal(takenDom.status, 200);
+    const takenOrderId = takenDom.data.id;
+
+    p5State.failRefund = true;
+    const splitFailPay = await pilot.request(`/api/orders/${takenOrderId}/pay`, {
+      mode: "split",
+      personId,
+      requestKey: "p5-taken-split-pay",
+    });
+    const ykTaken = p5YkPayments.get(splitFailPay.data.externalId);
+    ykTaken.status = "succeeded";
+    ykTaken.paid = true;
+    await pilot.request(`/api/billing/payments/${splitFailPay.data.paymentId}/sync`, {});
+
+    // Wallet portion refunded immediately (100 RUB), card refund failure -> needs_review!
+    assert.equal((await pilot.request("/api/account")).data.balance, 100);
+    const reviewRes = await fetch(
+      `${p5Base}/api/internal/orders?status=needs_review`,
+      { headers: { Authorization: "Bearer p5-internal-secret" } },
+    );
+    assert.equal(reviewRes.status, 200);
+    const reviewJson = await reviewRes.json();
+    assert.equal(reviewJson.count, 1);
+    assert.equal(reviewJson.items[0].order.id, takenOrderId);
+    assert.equal(reviewJson.items[0].payments[0].refund_status, "failed");
+
+    // Recover refund via internal ops API once YooKassa gateway recovers.
+    p5State.failRefund = false;
+    const opsRefundRes = await fetch(`${p5Base}/api/internal/orders`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer p5-internal-secret",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "refund", orderId: takenOrderId }),
+    });
+    assert.equal(opsRefundRes.status, 200);
+    const opsRefundJson = await opsRefundRes.json();
+    assert.equal(opsRefundJson.status, "failed");
+    assert.equal(
+      [...p5YkRefunds.keys()].filter((id) => id.startsWith("rf-p5-")).length,
+      1,
+    );
+
+    // 8. Register valid domain -> is_autoprolong_enabled is ALWAYS false upstream + respects pilot spend cap!
+    const okDomOrder = await pilot.request("/api/orders", {
+      kind: "domain",
+      name: "pilot-site.ru",
+      personId,
+      requestKey: "p5-ok-dom-ru",
+    });
+    assert.equal(okDomOrder.status, 200);
+    const okDomCard = await pilot.request(`/api/orders/${okDomOrder.data.id}/pay`, {
+      mode: "card",
+      personId,
+      requestKey: "p5-ok-dom-pay",
+    });
+    const ykOkDom = p5YkPayments.get(okDomCard.data.externalId);
+    ykOkDom.status = "succeeded";
+    ykOkDom.paid = true;
+    await pilot.request(`/api/billing/payments/${okDomCard.data.paymentId}/sync`, {});
+
+    const regReq = p5State.domainRequests.find((r) => r.fqdn === "pilot-site.ru");
+    assert.equal(regReq.is_autoprolong_enabled, false);
+    const pilotDom = (await pilot.request("/api/account")).data.services.find(
+      (s) => s.kind === "domain",
+    );
+    assert.ok(pilotDom);
+
+    // Turning auto-renew ON locally must still keep Timeweb autoprolong disabled!
+    assert.equal(
+      (
+        await pilot.request(`/api/services/${pilotDom.id}`, {
+          action: "renewal",
+          enabled: true,
+        })
+      ).status,
+      200,
+    );
+    assert.equal(p5State.domains.get("pilot-site.ru").is_autoprolong_enabled, false);
+
+    // Pilot spend cap: committed spend is 500 + 200 = 700; adding 500 + 250 = 1450 fits within 1500,
+    // while another 500 RUB VPS (1450 + 500 > 1500) is rejected with 503.
+    const capBlocked = await pilot.request("/api/orders", {
+      kind: "vps",
+      presetId: 101,
+      osId: 79,
+      location: "ru-1",
+      name: "p5-cap-1",
+      requestKey: "p5-cap-order-1",
+    });
+    assert.equal(capBlocked.status, 200);
+    // Pay via card to reach 700 + 500 = 1200 spent.
+    const capPay1 = await pilot.request(`/api/orders/${capBlocked.data.id}/pay`, {
+      mode: "card",
+      requestKey: "p5-cap-pay-1",
+    });
+    const ykCap1 = p5YkPayments.get(capPay1.data.externalId);
+    ykCap1.status = "succeeded";
+    ykCap1.paid = true;
+    await pilot.request(`/api/billing/payments/${capPay1.data.paymentId}/sync`, {});
+
+    // Manual domain prolong order extends domain cleanly without exceeding 1500 cap or creating duplicate subs.
+    const prolongOrder = await pilot.request("/api/orders", {
+      kind: "domain",
+      action: "prolong",
+      name: "pilot-site.ru",
+      period: "P1Y",
+      requestKey: "p5-dom-prolong-1",
+    });
+    assert.equal(prolongOrder.status, 200);
+    const prolongCard = await pilot.request(`/api/orders/${prolongOrder.data.id}/pay`, {
+      mode: "card",
+      requestKey: "p5-dom-prolong-pay-1",
+    });
+    const ykProlong = p5YkPayments.get(prolongCard.data.externalId);
+    ykProlong.status = "succeeded";
+    ykProlong.paid = true;
+    await pilot.request(`/api/billing/payments/${prolongCard.data.paymentId}/sync`, {});
+    assert.equal(
+      p5State.domains.get("pilot-site.ru").is_autoprolong_enabled,
+      false,
+    );
+
+    // Next 500 RUB VPS (1450 + 500 > 1500) is blocked by pilot spend cap!
+    const overCap = await pilot.request("/api/orders", {
+      kind: "vps",
+      presetId: 101,
+      osId: 79,
+      location: "ru-1",
+      name: "p5-over-cap",
+      requestKey: "p5-over-cap",
+    });
+    assert.equal(overCap.status, 503);
+
+    // 9. Cloud renewal lifecycle: 7d notice once, price increase pause + approve, 24h low balance no suspend, expiry suspend, grace restore!
+    const maintenance = () =>
+      fetch(`${p5Base}/api/internal/billing`, {
+        method: "POST",
+        headers: { Authorization: "Bearer p5-internal-secret" },
+      }).then((r) => r.json());
+
+    // Set VPS subscription due in 5 days -> 7d reminder triggers ONCE across 2 ticks.
+    const in5Days = Date.now() + 5 * 86_400_000;
+    await runP5D1(
+      `UPDATE subscriptions SET next_charge_at=${in5Days} WHERE service_id='${vpsService.id}'`,
+    );
+    const beforeMailCount = postboxEmails.length;
+    await maintenance();
+    await maintenance();
+    const notices7d = postboxEmails
+      .slice(beforeMailCount)
+      .filter((m) => m.payload.Content.Simple.Subject.Data.includes("Напоминание о продлении"));
+    assert.equal(notices7d.length, 1);
+
+    // Price increase blocks auto-renew until user confirms.
+    p5State.presetCost = 700; // retail jumps from 600 -> 840
+    const in12Hours = Date.now() + 12 * 3600_000;
+    await runP5D1(
+      `UPDATE subscriptions SET next_charge_at=${in12Hours} WHERE service_id='${vpsService.id}'`,
+    );
+    await runP5D1("DELETE FROM provider_catalog_cache WHERE category='vps:presets'");
+    const priceTick = await maintenance();
+    assert.equal(priceTick.tick.renewed, 0);
+    const accPriceWait = (await pilot.request("/api/account")).data;
+    const vpsPricePending = accPriceWait.services.find((s) => s.id === vpsService.id);
+    assert.equal(vpsPricePending.pendingPriceRub, 840);
+    assert.equal(vpsPricePending.subscriptionStatus, "active");
+
+    // User approves new price; balance is only 100 RUB (< 840), so 24h tick notifies low balance WITHOUT suspending before expiry!
+    assert.equal(
+      (
+        await pilot.request(`/api/services/${vpsService.id}`, {
+          action: "approve_renewal_price",
+        })
+      ).status,
+      200,
+    );
+    const tickLowBal = await maintenance();
+    assert.equal(tickLowBal.tick.suspended, 0);
+    assert.equal(
+      p5State.servers.get(Number(vpsService.twResourceId)).status,
+      "on",
+    );
+
+    // Once period expires with low balance -> suspended with 7d grace & server stopped.
+    await runP5D1(
+      `UPDATE subscriptions SET next_charge_at=${Date.now() - 1000} WHERE service_id='${vpsService.id}'`,
+    );
+    const tickExp = await maintenance();
+    assert.equal(tickExp.tick.suspended, 1);
+    assert.equal(
+      p5State.servers.get(Number(vpsService.twResourceId)).status,
+      "off",
+    );
+    // Power start without renewing is blocked with 402!
+    assert.equal(
+      (await pilot.request(`/api/services/${vpsService.id}`, { action: "start" })).status,
+      402,
+    );
+
+    // Topup 800 RUB (100 + 800 = 900) and test manual grace restore -> beats deletion & starts server!
+    const topup800 = await pilot.request("/api/billing/topup", {
+      amountRub: 800,
+      requestKey: "p5-topup-restore",
+    });
+    const ykTop800 = p5YkPayments.get(topup800.data.externalId);
+    ykTop800.status = "succeeded";
+    ykTop800.paid = true;
+    // Sync topup directly tests auto-renewal recovery too OR we can toggle auto_renew=0 first if testing manual!
+    // Wait: auto_renew=1 restores automatically right on sync! Let's verify auto-restore works cleanly on topup sync!
+    await pilot.request(`/api/billing/payments/${topup800.data.paymentId}/sync`, {});
+    const accRestored = (await pilot.request("/api/account")).data;
+    assert.equal(accRestored.balance, 60); // 900 - 840 = 60
+    const restoredVps = accRestored.services.find((s) => s.id === vpsService.id);
+    assert.equal(restoredVps.subscriptionStatus, "active");
+    assert.equal(restoredVps.status, "running");
+    assert.equal(
+      p5State.servers.get(Number(vpsService.twResourceId)).status,
+      "on",
+    );
+
+    // Also verify manual grace restore via action: "renew" when auto_renew is off,
+    // and ensure expired grace in termination_pending cannot be renewed and deletes safely.
+    assert.equal(
+      (await pilot.request(`/api/services/${vpsService.id}`, { action: "renewal", enabled: false })).status,
+      200,
+    );
+    await runP5D1(
+      `UPDATE subscriptions SET next_charge_at=${Date.now() - 1000} WHERE service_id='${vpsService.id}'`,
+    );
+    await maintenance(); // suspends cleanly with 7d grace
+    const topup900 = await pilot.request("/api/billing/topup", {
+      amountRub: 900,
+      requestKey: "p5-topup-manual-restore",
+    });
+    const ykTop900 = p5YkPayments.get(topup900.data.externalId);
+    ykTop900.status = "succeeded";
+    ykTop900.paid = true;
+    await pilot.request(`/api/billing/payments/${topup900.data.paymentId}/sync`, {});
+    // Stays suspended until user clicks manual "Восстановить сервер" (`action: "renew"`).
+    assert.equal(
+      (await pilot.request("/api/account")).data.services.find((s) => s.id === vpsService.id).subscriptionStatus,
+      "suspended",
+    );
+    const manualRestore = await pilot.request(`/api/services/${vpsService.id}`, {
+      action: "renew",
+      expectedPriceRub: 840,
+      requestKey: "p5-manual-renew-1",
+    });
+    assert.equal(manualRestore.status, 200);
+    assert.equal(manualRestore.data.restored, true);
+    assert.equal(
+      p5State.servers.get(Number(vpsService.twResourceId)).status,
+      "on",
+    );
+
+    const capVps = (await pilot.request("/api/account")).data.services.find(
+      (s) => s.kind === "vps" && s.id !== vpsService.id,
+    );
+    assert.ok(capVps);
+    await runP5D1(
+      `UPDATE subscriptions SET status='termination_pending',grace_until=${Date.now() - 1000} WHERE service_id='${capVps.id}'`,
+    );
+    const expiredRenew = await pilot.request(`/api/services/${capVps.id}`, {
+      action: "renew",
+    });
+    assert.ok(expiredRenew.status === 404 || expiredRenew.status === 409);
+    await maintenance();
+    assert.equal(p5State.servers.has(Number(capVps.twResourceId)), false);
+    assert.equal(p5State.servers.has(Number(vpsService.twResourceId)), true);
   });
 });

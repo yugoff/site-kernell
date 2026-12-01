@@ -9,7 +9,12 @@ import {
   rateLimit,
 } from "@cloud/lib/auth";
 import { db, batch, activityStatement, auditStatement } from "@cloud/lib/database";
-import { salesEnabled } from "@cloud/lib/sales";
+import {
+  assertPilotUserAccess,
+  firstReleaseOnly,
+  newPurchasesEnabled,
+  salesEnabled,
+} from "@cloud/lib/sales";
 import {
   TimewebApiError,
   createFirewallGroup,
@@ -34,9 +39,16 @@ export async function POST(request: Request) {
         "Подтвердите email в разделе «Настройки» перед созданием ресурсов.",
       );
     }
+    if (firstReleaseOnly()) {
+      throw new ApiError(403, "В первом релизе доступны только VPS и домены.");
+    }
     if (!salesEnabled() || !timewebToken()) {
       throw new ApiError(503, "Управление облачной инфраструктурой пока недоступно.");
     }
+    if (!newPurchasesEnabled()) {
+      throw new ApiError(503, "Создание новых ресурсов временно приостановлено.");
+    }
+    assertPilotUserAccess(user.email);
 
     await rateLimit(`infra-free:${user.id}`, 20);
     const body = await jsonBody(request);

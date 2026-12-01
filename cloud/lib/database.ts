@@ -14,7 +14,12 @@ import type {
 } from "./catalog";
 import { decryptJson, encryptJson } from "./crypto";
 import { batch, db } from "./d1";
-import { salesEnabled } from "./sales";
+import {
+  firstReleaseOnly,
+  isPilotAllowedUser,
+  newPurchasesEnabled,
+  salesEnabled,
+} from "./sales";
 
 export { batch, db };
 
@@ -77,7 +82,9 @@ const sshKeysQuery =
 const ledgerEntriesQuery =
   "SELECT id,direction,amount_kopecks,kind,note,created_at AS createdAt FROM ledger_entries WHERE user_id=? ORDER BY created_at DESC LIMIT 30";
 const paymentsQuery =
-  "SELECT id,provider,external_id AS externalId,amount_kopecks,status,receipt_url AS receiptUrl,created_at AS createdAt FROM payments WHERE user_id=? ORDER BY created_at DESC LIMIT 20";
+  "SELECT id,provider,external_id AS externalId,amount_kopecks,purpose,order_id AS orderId,wallet_reserved_kopecks,refunded_kopecks,refund_status AS refundStatus,status,receipt_url AS receiptUrl,payload_json AS payloadJson,created_at AS createdAt FROM payments WHERE user_id=? ORDER BY created_at DESC LIMIT 50";
+const serviceSubscriptionsQuery =
+  "SELECT service_id AS serviceId,status,grace_until AS graceUntil,retail_kopecks AS retailKopecks,pending_retail_kopecks AS pendingRetailKopecks FROM subscriptions WHERE user_id=? AND service_id IS NOT NULL ORDER BY created_at ASC";
 
 export async function listDomainPersonsForUser(userId: string): Promise<DomainPersonSummary[]> {
   return await db().prepare(domainPersonsQuery).all(userId) as unknown as DomainPersonSummary[];
@@ -148,7 +155,7 @@ function parsePlainMetadata(raw: string | null): Record<string, unknown> | null 
 
 export async function accountFor(user: User): Promise<Account> {
   const sql = db();
-  const [serviceRows, orders, activity, credentials, balance, persons, keys, ledger, payments] = await batch(
+  const [serviceRows, orders, activity, credentials, balance, persons, keys, ledger, payments, subscriptions] = await batch(
     sql.prepare(
       "SELECT id,kind,name,status,price,renewal,details,address,auto_renew AS autoRenew,tw_resource_id AS twResourceId,metadata_json AS metadataJson FROM services WHERE user_id=? ORDER BY kind DESC,name",
     ).bind(user.id),
@@ -163,6 +170,7 @@ export async function accountFor(user: User): Promise<Account> {
       sql.prepare(sshKeysQuery).bind(user.id),
       sql.prepare(ledgerEntriesQuery).bind(user.id),
       sql.prepare(paymentsQuery).bind(user.id),
+      sql.prepare(serviceSubscriptionsQuery).bind(user.id),
     ]),
   );
   const services = serviceRows.results as Array<
@@ -174,23 +182,112 @@ export async function accountFor(user: User): Promise<Account> {
   const ledgerEntries = (ledger?.results ?? []) as Array<
     Omit<LedgerEntry, "amountRub"> & { amount_kopecks: number }
   >;
-  const paymentEntries = (payments?.results ?? []) as Array<
-    Omit<PaymentSummary, "amountRub"> & { amount_kopecks: number }
+  const rawPaymentEntries = (payments?.results ?? []) as Array<
+    Omit<PaymentSummary, "amountRub" | "walletReservedRub" | "refundedRub"> & {
+      amount_kopecks: number;
+      wallet_reserved_kopecks: number;
+      refunded_kopecks: number;
+      payloadJson?: string | null;
+    }
   >;
-  const yookassaEnabled = salesEnabled() && Boolean(
+  const subByService = new Map<
+    string,
+    {
+      status: string;
+      graceUntil: number | null;
+      retailKopecks: number;
+      pendingRetailKopecks: number | null;
+    }
+  >();
+  for (const row of (subscriptions?.results ?? []) as Array<{
+    serviceId: string;
+    status: string;
+    graceUntil: number | null;
+    retailKopecks: number;
+    pendingRetailKopecks: number | null;
+  }>) {
+    subByService.set(row.serviceId, row);
+  }
+  const pendingOrderPayments = new Map<
+    string,
+    {
+      id: string;
+      status: string;
+      amountRub: number;
+      walletReservedRub: number;
+      confirmationUrl: string | null;
+    }
+  >();
+  const paymentEntries: PaymentSummary[] = rawPaymentEntries.map(
+    ({
+      amount_kopecks,
+      wallet_reserved_kopecks,
+      refunded_kopecks,
+      payloadJson,
+      ...row
+    }) => {
+      const amountRub = Math.round((amount_kopecks / 100) * 100) / 100;
+      const walletReservedRub =
+        Math.round(((wallet_reserved_kopecks || 0) / 100) * 100) / 100;
+      const refundedRub =
+        Math.round(((refunded_kopecks || 0) / 100) * 100) / 100;
+      if (
+        row.purpose === "order" &&
+        row.orderId &&
+        (row.status === "pending" || row.status === "waiting_for_capture") &&
+        !pendingOrderPayments.has(row.orderId)
+      ) {
+        const parsedPayload = parsePlainMetadata(payloadJson ?? null);
+        const confirmation = parsedPayload?.confirmation as
+          | { confirmation_url?: string }
+          | undefined;
+        pendingOrderPayments.set(row.orderId, {
+          id: row.id,
+          status: row.status,
+          amountRub,
+          walletReservedRub,
+          confirmationUrl: confirmation?.confirmation_url ?? null,
+        });
+      }
+      return {
+        ...row,
+        amountRub,
+        walletReservedRub,
+        refundedRub,
+      };
+    },
+  );
+  const salesAllowed = salesEnabled();
+  const yookassaEnabled = salesAllowed && Boolean(
     cloudSetting("YOOKASSA_SHOP_ID")?.trim() &&
       cloudSetting("YOOKASSA_SECRET_KEY")?.trim(),
   );
-  const timewebEnabled = salesEnabled() && Boolean(cloudSetting("TIMEWEB_TOKEN")?.trim());
+  const timewebEnabled = salesAllowed && Boolean(cloudSetting("TIMEWEB_TOKEN")?.trim());
   return {
     user,
-    services: services.map(({ metadataJson, ...service }) => ({
-      ...service,
-      autoRenew: Boolean(service.autoRenew),
-      hasCredentials: credSet.has(service.id),
-      metadata: parsePlainMetadata(metadataJson),
+    services: services.map(({ metadataJson, ...service }) => {
+      const sub = subByService.get(service.id);
+      return {
+        ...service,
+        autoRenew: Boolean(service.autoRenew),
+        hasCredentials: credSet.has(service.id),
+        metadata: parsePlainMetadata(metadataJson),
+        subscriptionStatus: sub?.status ?? null,
+        graceUntil:
+          sub?.graceUntil && sub.graceUntil > 0
+            ? new Date(sub.graceUntil).toISOString()
+            : null,
+        renewalPriceRub: sub ? Math.round(sub.retailKopecks / 100) : null,
+        pendingPriceRub:
+          sub?.pendingRetailKopecks && sub.pendingRetailKopecks > 0
+            ? Math.round(sub.pendingRetailKopecks / 100)
+            : null,
+      };
+    }),
+    orders: (orders.results as Order[]).map((order) => ({
+      ...order,
+      pendingPayment: pendingOrderPayments.get(order.id) ?? null,
     })),
-    orders: orders.results as Order[],
     activity: activity.results as Activity[],
     balance: user.demo ? 2480 : Math.round(currentBalance / 100),
     domainPersons: (persons?.results ?? []) as DomainPersonSummary[],
@@ -199,12 +296,13 @@ export async function accountFor(user: User): Promise<Account> {
       ...row,
       amountRub: Math.round(amount_kopecks / 100),
     })),
-    payments: paymentEntries.map(({ amount_kopecks, ...row }) => ({
-      ...row,
-      amountRub: Math.round(amount_kopecks / 100),
-    })),
+    payments: paymentEntries,
     yookassaEnabled,
     timewebEnabled,
+    salesAllowed,
+    newPurchasesAllowed: newPurchasesEnabled(),
+    firstReleaseOnly: firstReleaseOnly(),
+    pilotAllowed: user.demo ? true : isPilotAllowedUser(user.email),
   };
 }
 

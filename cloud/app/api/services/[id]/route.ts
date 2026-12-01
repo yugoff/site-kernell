@@ -10,7 +10,11 @@ import type { ServiceKind } from "@cloud/lib/catalog";
 import { getVpsCatalogData } from "@cloud/lib/catalog-service";
 import { db, logActivity, logAudit, batch, activityStatement, auditStatement } from "@cloud/lib/database";
 import { handleInfraServiceAction } from "@cloud/lib/infra-actions";
-import { salesEnabled } from "@cloud/lib/sales";
+import {
+  approveSubscriptionRenewalPrice,
+  renewServiceSubscription,
+} from "@cloud/lib/billing-worker";
+import { assertPilotUserAccess, salesEnabled } from "@cloud/lib/sales";
 import { syncServiceFromProvider } from "@cloud/lib/provisioning";
 import {
   TimewebApiError,
@@ -25,6 +29,25 @@ import {
 } from "@cloud/lib/timeweb";
 
 export const runtime = "nodejs";
+
+async function assertServiceActiveForPower(serviceId: string, userId: string) {
+  const subRow = (await db()
+    .prepare(
+      "SELECT status FROM subscriptions WHERE service_id=? AND user_id=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .get(serviceId, userId)) as { status: string } | undefined;
+  if (
+    subRow &&
+    (subRow.status === "suspended" ||
+      subRow.status === "termination_pending" ||
+      subRow.status === "terminated")
+  ) {
+    throw new ApiError(
+      402,
+      "Услуга приостановлена за неуплату. Нажмите «Продлить», чтобы оплатить период и восстановить работу.",
+    );
+  }
+}
 
 function validateNameservers(raw: unknown): string[] {
   if (!Array.isArray(raw) || raw.length < 2 || raw.length > 4) {
@@ -125,6 +148,30 @@ export async function POST(
       });
     }
 
+    if (action === "approve_renewal_price") {
+      if (!salesEnabled()) {
+        throw new ApiError(503, "Управление продлением пока отключено.");
+      }
+      return Response.json(await approveSubscriptionRenewalPrice(user.id, id));
+    }
+
+    if (action === "renew") {
+      if (!salesEnabled()) {
+        throw new ApiError(503, "Оплата продления пока отключена.");
+      }
+      assertPilotUserAccess(user.email);
+      return Response.json(
+        await renewServiceSubscription(user.id, id, {
+          expectedPriceRub:
+            typeof body.expectedPriceRub === "number"
+              ? body.expectedPriceRub
+              : undefined,
+          requestKey:
+            typeof body.requestKey === "string" ? body.requestKey : undefined,
+        }),
+      );
+    }
+
     if (!service.tw_resource_id || !timewebToken()) {
       throw new ApiError(
         503,
@@ -144,6 +191,7 @@ export async function POST(
 
     if (service.kind === "vps") {
       if (action === "start") {
+        await assertServiceActiveForPower(id, user.id);
         await runTimewebServerAction(twId, "start");
         await db()
           .prepare("UPDATE services SET status='running' WHERE id=? AND user_id=?")
@@ -167,6 +215,7 @@ export async function POST(
       }
 
       if (action === "restart") {
+        await assertServiceActiveForPower(id, user.id);
         if (service.status !== "running") {
           throw new ApiError(400, "Сначала запустите сервер.");
         }
@@ -332,7 +381,8 @@ export async function POST(
       if (typeof body.enabled !== "boolean") {
         throw new ApiError(400, "Проверьте настройку продления.");
       }
-      await patchDomainSettings(twId, { is_autoprolong_enabled: body.enabled });
+      // Cloud owns domain renewal billing; upstream autoprolong must always stay disabled.
+      await patchDomainSettings(twId, { is_autoprolong_enabled: false });
       const flag = body.enabled ? 1 : 0;
       await batch(
         db()

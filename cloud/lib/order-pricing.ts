@@ -52,6 +52,14 @@ function matchPreset(
   if (numericPresetId !== null) {
     const byId = presets.find((item) => item.id === numericPresetId);
     if (!byId) return null;
+    if (
+      source !== "fallback" &&
+      preferredLocation &&
+      byId.location &&
+      byId.location !== preferredLocation
+    ) {
+      return null;
+    }
     const label =
       byId.name ||
       byId.description_short ||
@@ -70,7 +78,7 @@ function matchPreset(
     return bySlug ? { preset: bySlug, label: fallbackPlan.name } : null;
   }
 
-  // Match live Timeweb preset by specs, preferring selected location if available.
+  // Match live Timeweb preset strictly by specs and requested location.
   const targetRamMb = fallbackPlan.ram * 1024;
   const targetDiskMb = fallbackPlan.disk * 1024;
   const specMatches = presets.filter(
@@ -79,12 +87,16 @@ function matchPreset(
       item.ram === targetRamMb &&
       item.disk >= targetDiskMb,
   );
-  const candidates = specMatches.length ? specMatches : presets;
-  const byLocation = preferredLocation
-    ? candidates.find((item) => item.location === preferredLocation)
-    : undefined;
-  const chosen = byLocation ?? candidates[0];
-  if (!chosen) return null;
+  if (!specMatches.length) return null;
+
+  const hasLocationMetadata = specMatches.some((item) => Boolean(item.location));
+  const candidates =
+    preferredLocation && hasLocationMetadata
+      ? specMatches.filter((item) => item.location === preferredLocation)
+      : specMatches;
+  if (!candidates.length) return null;
+
+  const chosen = candidates[0];
   return {
     preset: chosen,
     label: chosen.description_short || fallbackPlan.name,
@@ -244,11 +256,26 @@ export async function resolveVpsOrderSpec(
       ? body.availabilityZone.trim()
       : null;
 
+  const retailAmount = Math.max(1, Math.round(preset.retailPrice));
+  const expectedPrice = Number(body.expectedRetailPrice);
+  if (
+    body.expectedRetailPrice !== undefined &&
+    body.expectedRetailPrice !== null &&
+    Number.isFinite(expectedPrice) &&
+    expectedPrice > 0 &&
+    Math.round(expectedPrice) !== retailAmount
+  ) {
+    throw new ApiError(
+      409,
+      `Цена тарифа изменилась (${retailAmount} ₽ вместо ${Math.round(expectedPrice)} ₽). Проверьте параметры перед оформлением.`,
+    );
+  }
+
   return {
     kind: "vps",
     title: `VPS ${name} · ${planLabel} · ${osLabel} · ${locationLabel}`,
     costAmount: Math.max(1, Math.round(preset.costPrice)),
-    retailAmount: Math.max(1, Math.round(preset.retailPrice)),
+    retailAmount,
     payload: {
       kind: "vps",
       presetId: preset.id,
@@ -386,11 +413,32 @@ export async function resolveDomainOrderSpec(
         ? matchedZone.costRenewal
         : matchedZone.costRegistration;
 
+  if (unitRetail <= 0 || unitCost <= 0) {
+    throw new ApiError(
+      400,
+      "Выбранная операция для этой доменной зоны сейчас недоступна.",
+    );
+  }
+
   const privacyAddition = isWhoisPrivacy
     ? matchedZone.whoisPrivacyPrice * years
     : 0;
   const retailAmount = Math.max(1, Math.round(unitRetail * years + privacyAddition));
   const costAmount = Math.max(1, Math.round(unitCost * years));
+
+  const expectedDomainPrice = Number(body.expectedRetailPrice);
+  if (
+    body.expectedRetailPrice !== undefined &&
+    body.expectedRetailPrice !== null &&
+    Number.isFinite(expectedDomainPrice) &&
+    expectedDomainPrice > 0 &&
+    Math.round(expectedDomainPrice) !== retailAmount
+  ) {
+    throw new ApiError(
+      409,
+      `Стоимость домена изменилась (${retailAmount} ₽ вместо ${Math.round(expectedDomainPrice)} ₽). Обновите страницу перед оформлением.`,
+    );
+  }
 
   const unicodeDomain = domainToUnicode(ascii) || rawName;
   const actionLabel =
